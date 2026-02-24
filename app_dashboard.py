@@ -261,6 +261,18 @@ INDEX_HTML = """<!DOCTYPE html>
     .groups-list li { padding: 10px 0; color: var(--text-muted); border-bottom: 1px solid var(--border); }
     .groups-list li:last-child { border-bottom: none; }
     .groups-list .schedule { display: block; margin-top: 4px; font-size: 0.8rem; color: var(--text-dim); }
+    .courses-pagination {
+      display: flex; align-items: center; gap: 16px; flex-wrap: wrap;
+      margin-top: 14px; padding: 12px 0; border-top: 1px solid var(--border);
+      font-size: 0.875rem; color: var(--text-muted);
+    }
+    .courses-pagination .pagination-info { margin-right: 8px; }
+    .courses-pagination select {
+      padding: 6px 10px; border-radius: var(--radius-sm); border: 1px solid var(--border);
+      background: var(--bg); color: var(--text); font-size: 0.85rem; font-family: inherit;
+    }
+    .courses-pagination .btn-pag { padding: 6px 14px; font-size: 0.85rem; }
+    .courses-pagination .btn-pag:disabled { opacity: 0.5; cursor: not-allowed; }
     .notif {
       padding: 14px 16px;
       margin-bottom: 10px;
@@ -486,6 +498,7 @@ INDEX_HTML = """<!DOCTYPE html>
         </thead>
         <tbody id="coursesBody"></tbody>
       </table>
+      <div id="coursesPagination" class="courses-pagination" style="display: none;"></div>
     </div>
     </div>
   </div>
@@ -519,11 +532,14 @@ INDEX_HTML = """<!DOCTYPE html>
       return m ? m[1] : '';
     }
     var allCourses = [];
+    var coursesPage = 1;
+    var coursesPageSize = 20;
     function loadCourses() {
       fetch('/api/courses').then(r => r.json()).then(data => {
         allCourses = data || [];
+        coursesPage = 1;
         renderCourses();
-      }).catch(() => { allCourses = []; document.getElementById('coursesBody').innerHTML = '<tr><td colspan="6">Error loading courses.</td></tr>'; });
+      }).catch(() => { allCourses = []; document.getElementById('coursesBody').innerHTML = '<tr><td colspan="6">Error loading courses.</td></tr>'; document.getElementById('coursesPagination').style.display = 'none'; });
     }
     function applyColumnFilters() {
       const fIndex = (document.getElementById('filterIndex').value || '').toLowerCase();
@@ -550,8 +566,18 @@ INDEX_HTML = """<!DOCTYPE html>
     function renderCourses() {
       const filtered = applyColumnFilters();
       const tbody = document.getElementById('coursesBody');
-      if (!filtered.length) { tbody.innerHTML = '<tr><td colspan="6">No courses match filters.</td></tr>'; return; }
-      tbody.innerHTML = filtered.map(c => {
+      const paginationEl = document.getElementById('coursesPagination');
+      const total = filtered.length;
+      if (!total) {
+        tbody.innerHTML = '<tr><td colspan="6">No courses match filters.</td></tr>';
+        paginationEl.style.display = 'none';
+        return;
+      }
+      const totalPages = Math.max(1, Math.ceil(total / coursesPageSize));
+      if (coursesPage > totalPages) coursesPage = totalPages;
+      const start = (coursesPage - 1) * coursesPageSize;
+      const pageRows = filtered.slice(start, start + coursesPageSize);
+      tbody.innerHTML = pageRows.map(c => {
         var idx = courseIndexFromUrl(c.url) || '—';
         return '<tr class="course-data-row" data-course-id="' + c.id + '">' +
           '<td>' + escapeHtml(idx) + '</td>' +
@@ -562,6 +588,20 @@ INDEX_HTML = """<!DOCTYPE html>
           '<td><button type="button" class="btn-link details-btn" data-course-id="' + c.id + '">Details</button></td>' +
         '</tr>';
       }).join('');
+      paginationEl.style.display = 'flex';
+      paginationEl.innerHTML =
+        '<span class="pagination-info">' + (start + 1) + '–' + (start + pageRows.length) + ' of ' + total + '</span>' +
+        '<label>Rows per page: <select id="coursesPageSizeSelect">' +
+          [10, 20, 50, 100].map(function(n) { return '<option value="' + n + '"' + (coursesPageSize === n ? ' selected' : '') + '>' + n + '</option>'; }).join('') +
+        '</select></label>' +
+        '<button type="button" class="btn btn-secondary btn-pag" id="coursesPrev">Previous</button>' +
+        '<span class="pagination-info">Page ' + coursesPage + ' of ' + totalPages + '</span>' +
+        '<button type="button" class="btn btn-secondary btn-pag" id="coursesNext">Next</button>';
+      document.getElementById('coursesPrev').disabled = coursesPage <= 1;
+      document.getElementById('coursesNext').disabled = coursesPage >= totalPages;
+      document.getElementById('coursesPrev').onclick = function() { if (coursesPage > 1) { coursesPage--; renderCourses(); } };
+      document.getElementById('coursesNext').onclick = function() { if (coursesPage < totalPages) { coursesPage++; renderCourses(); } };
+      document.getElementById('coursesPageSizeSelect').onchange = function() { coursesPageSize = parseInt(this.value, 10); coursesPage = 1; renderCourses(); };
     }
     function buildGroupsHtml(g) {
       if (!g || !g.length) return '<li>No groups</li>';
@@ -839,9 +879,9 @@ INDEX_HTML = """<!DOCTYPE html>
     document.getElementById('targetCourseResults').addEventListener('click', function(e) { e.stopPropagation(); });
     document.getElementById('targetGroupResults').addEventListener('click', function(e) { e.stopPropagation(); });
     ['filterIndex','filterCourse','filterCode','filterGroups','filterSemester'].forEach(function(id) {
-      document.getElementById(id).addEventListener('input', renderCourses);
+      document.getElementById(id).addEventListener('input', function() { coursesPage = 1; renderCourses(); });
     });
-    document.getElementById('filterGroupsNotNull').addEventListener('change', renderCourses);
+    document.getElementById('filterGroupsNotNull').addEventListener('change', function() { coursesPage = 1; renderCourses(); });
     document.getElementById('coursesContainer').addEventListener('click', function(e) {
       const btn = e.target.closest('.btn-link.details-btn[data-course-id]');
       if (btn) {
