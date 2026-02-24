@@ -1,43 +1,524 @@
+"""
+BTU Auto-chooser — runs in a real browser via Selenium and auto-clicks
+the login button, one of the action buttons, and the bookmark.
+Uses Google sign-in for classroom.btu.edu.ge.
+"""
+
+import os
+import re
+import threading
 import time
 from random import random
-import pyautogui
 
-bookmark_xy = (630, 85)
-login_xy = (1080, 360)
-first_button_xy = (1640, 350)
-button_count = 7
-button_delta = 50
-button_color = (51, 122, 183)
-hovered_color = (40, 96, 144)
-stop_x_limit = 400
+try:
+    from dotenv import load_dotenv
+    load_dotenv()
+except ImportError:
+    pass
+try:
+    from db import (
+        log_activity,
+        get_chooser_paused,
+        get_chooser_targets,
+        add_notification,
+        get_course_name_by_url,
+        get_chooser_retry_seconds,
+        get_headless,
+        get_single_tab,
+    )
+except ImportError:
+    def log_activity(msg, detail=None):
+        pass
+    def get_chooser_paused():
+        return False
+    def get_chooser_targets():
+        return []
+    def add_notification(*args, **kwargs):
+        pass
+    def get_course_name_by_url(url):
+        return None
+    def get_chooser_retry_seconds():
+        try:
+            return max(0.3, min(10.0, float(os.environ.get("CHOOSER_RETRY_SECONDS", "1.0").strip())))
+        except (ValueError, TypeError):
+            return 1.0
+    def get_headless():
+        return os.environ.get("HEADLESS", "").strip().lower() in ("1", "true", "yes")
+    def get_single_tab():
+        return os.environ.get("SINGLE_TAB", "").strip().lower() in ("1", "true", "yes")
 
-# get coordinates
-# while True:
-#     print(pyautogui.position())
-#     input()
-#     time.sleep(0.5)
+from selenium import webdriver
+from selenium.webdriver.chrome.options import Options
+from selenium.webdriver.chrome.service import Service
+from selenium.webdriver.common.by import By
+from selenium.webdriver.common.keys import Keys
+from selenium.webdriver.support.ui import WebDriverWait
+from selenium.webdriver.support import expected_conditions as EC
+from webdriver_manager.chrome import ChromeDriverManager
 
-while True:
-    im = pyautogui.screenshot()
-    if im.getpixel(login_xy) == button_color:
-        pyautogui.click(*login_xy)
-        while True:
-            im = pyautogui.screenshot()
-            if im.getpixel(login_xy) != hovered_color:
+# --- Configuration ---
+START_URL = "https://classroom.btu.edu.ge"
+
+# Google login: set env vars so your password is never in code.
+# In terminal: export GMAIL_USER="you@gmail.com"  export GMAIL_PASSWORD="your-app-password"
+# For 2FA accounts use an App Password: https://myaccount.google.com/apppasswords
+GMAIL_USER = os.environ.get("GMAIL_USER", "").strip()
+GMAIL_PASSWORD = os.environ.get("GMAIL_PASSWORD", "").strip()
+
+# Optional: use a Chrome profile where you're already logged into Google.
+# Leave empty to use a fresh profile (then we use GMAIL_* env to log in).
+# Example (macOS): os.path.expanduser("~/Library/Application Support/Google/Chrome")
+CHROME_USER_DATA_DIR = os.environ.get("CHROME_USER_DATA_DIR", "").strip()
+
+# Course(s) and group(s): loaded from dashboard-defined targets (chooser_targets table). Define from dashboard.
+def _load_course_list():
+    """Load (url, group_number) list from DB (chooser_targets). Refreshed each cycle."""
+    targets = get_chooser_targets()
+    return [(t["course_url"], t["group_number"]) for t in targets]
+
+
+def _notify_chooser_success(url: str, group: str, already: bool = False):
+    """Record a chooser_success notification when auto-chooser selects a group."""
+    try:
+        name = get_course_name_by_url(url) or url
+        msg = f"Already in group {group}: {name}" if already else f"Chosen: {name} (group {group})"
+        add_notification(
+            course_id=None,
+            course_url=url,
+            course_name=name,
+            change_type="chooser_success",
+            message=msg,
+        )
+    except Exception:
+        pass
+
+# CSS selectors for the elements to click (customize for your site)
+LOGIN_SELECTOR = "button[type='submit'], .btn-login, #login-btn"  # Login button
+BOOKMARK_SELECTOR = ".bookmark, [data-bookmark], #bookmark"       # Bookmark / fav link
+BUTTONS_SELECTOR = ".action-buttons button, .btn-group .btn"     # Selector that matches all 7 buttons
+ACTIVE_BUTTON_CLASS = "btn-primary"  # Class that marks the “active” button to click (optional)
+
+# How long to run the loop (seconds). None = run until you close the browser.
+RUN_DURATION_SECONDS = None
+
+# HEADLESS, SINGLE_TAB, CHOOSER_RETRY_SECONDS: read from dashboard DB (get_headless, get_single_tab, get_chooser_retry_seconds) with .env fallback.
+
+
+def create_driver():
+    options = Options()
+    if get_headless():
+        options.add_argument("--headless=new")
+    options.add_argument("--no-sandbox")
+    options.add_argument("--disable-dev-shm-usage")
+    # Reduce "Sign in to Chrome?" prompt (sync/profile sign-in)
+    options.add_experimental_option("prefs", {
+        "signin.allowed_on_next_startup": False,
+        "credentials_enable_service": False,
+        "profile.password_manager_enabled": False,
+    })
+    if CHROME_USER_DATA_DIR:
+        options.add_argument(f"--user-data-dir={CHROME_USER_DATA_DIR}")
+        options.add_argument("--profile-directory=Default")
+    service = Service(ChromeDriverManager().install())
+    return webdriver.Chrome(service=service, options=options)
+
+
+def wait_for_google_login(driver, wait, max_wait_2fa_seconds=None):
+    """Handle Google sign-in: click 'Sign in with Google' on BTU, then fill email/password on accounts.google.com.
+    If max_wait_2fa_seconds is set (e.g. 120), stop waiting for 2FA after that many seconds so the caller doesn't hang."""
+    # Wait for and click "Sign in with Google" (or similar) on the BTU page
+    try:
+        google_btn = wait.until(
+            EC.element_to_be_clickable((
+                By.XPATH,
+                "//a[contains(@href,'accounts.google.com') or contains(.,'Google')] | //button[contains(.,'Google')]"
+            ))
+        )
+        google_btn.click()
+        print("Clicked Sign in with Google")
+        time.sleep(2)
+    except Exception:
+        # Maybe already on Google or page structure is different
+        pass
+
+    # If we're on accounts.google.com and have credentials, fill the form
+    if "accounts.google.com" in driver.current_url:
+        if not (GMAIL_USER and GMAIL_PASSWORD):
+            print("No GMAIL_USER/GMAIL_PASSWORD set. Log in manually in the browser.")
+        else:
+            try:
+                # Email step
+                email_inp = wait.until(EC.presence_of_element_located((By.CSS_SELECTOR, "input[type='email'], input[name='identifier']")))
+                email_inp.clear()
+                email_inp.send_keys(GMAIL_USER)
+                email_inp.send_keys(Keys.RETURN)
+                time.sleep(2)
+                # Password step
+                pwd_inp = wait.until(EC.presence_of_element_located((By.CSS_SELECTOR, "input[type='password'], input[name='Passwd']")))
+                pwd_inp.clear()
+                pwd_inp.send_keys(GMAIL_PASSWORD)
+                pwd_inp.send_keys(Keys.RETURN)
+                time.sleep(2)
+                print("Submitted Google email and password")
+            except Exception as e:
+                print("Could not auto-fill Google form:", e)
+
+    # If you use 2FA: complete it in the browser, then we continue.
+    waited = 0
+    while "accounts.google.com" in driver.current_url:
+        if max_wait_2fa_seconds is not None and waited >= max_wait_2fa_seconds:
+            print("Login wait timeout; continuing anyway.")
+            break
+        print("Complete sign-in in the browser (e.g. 2FA). Waiting 60s...")
+        chunk = 60
+        if max_wait_2fa_seconds is not None:
+            chunk = min(60, max_wait_2fa_seconds - waited)
+            if chunk <= 0:
                 break
-        print('login')
-    else:    
-        for i in range(button_count):
-            x = first_button_xy[0]
-            y = first_button_xy[1] + button_delta * i
-            if im.getpixel((x, y)) == button_color:
-                pyautogui.click(x, y)
-                break
-            pyautogui.moveTo(x, y, duration = 0)
-    time.sleep(random()*2)
-    if pyautogui.position().x < stop_x_limit:
-        break
-    pyautogui.click(*bookmark_xy)
-    time.sleep(0.2)
-    if pyautogui.position().x < stop_x_limit:
-        break
+        time.sleep(chunk)
+        waited += chunk
+        if "classroom.btu.edu.ge" in driver.current_url or "myaccount.google.com" in driver.current_url:
+            break
+
+    # Return to classroom if we were redirected away
+    if "classroom.btu.edu.ge" not in driver.current_url:
+        driver.get(START_URL)
+        time.sleep(2)
+
+
+def _try_click_use_chrome_without_account(driver):
+    """Try to find and click 'Use Chrome Without an Account'. Returns True if clicked."""
+    selectors = [
+        "//button[contains(., 'Use Chrome Without an Account')]",
+        "//*[@role='button' and contains(., 'Use Chrome Without an Account')]",
+        "//*[contains(text(), 'Use Chrome Without an Account')]",
+        "//span[contains(text(), 'Use Chrome Without an Account')]/ancestor::*[@role='button' or self::button][1]",
+    ]
+    for xpath in selectors:
+        try:
+            el = driver.find_element(By.XPATH, xpath)
+            if el.is_displayed():
+                el.click()
+                return True
+        except Exception:
+            continue
+    return False
+
+
+def dismiss_sign_in_to_chrome_prompt(driver):
+    """Click 'Use Chrome Without an Account' when Chrome shows 'Sign in to Chrome?'."""
+    try:
+        if _try_click_use_chrome_without_account(driver):
+            print("Dismissed 'Sign in to Chrome?' (Use Chrome Without an Account)")
+            time.sleep(0.5)
+            return True
+        # Dialog might be inside an iframe
+        for frame in driver.find_elements(By.TAG_NAME, "iframe"):
+            try:
+                driver.switch_to.frame(frame)
+                if _try_click_use_chrome_without_account(driver):
+                    print("Dismissed 'Sign in to Chrome?' (inside iframe)")
+                    time.sleep(0.5)
+                    driver.switch_to.default_content()
+                    return True
+            except Exception:
+                pass
+            finally:
+                driver.switch_to.default_content()
+    except Exception:
+        pass
+    return False
+
+
+def wait_for_and_dismiss_sign_in_prompt(driver, wait_seconds=25):
+    """Poll for the 'Sign in to Chrome?' dialog (it can appear after a delay) and dismiss it."""
+    deadline = time.time() + wait_seconds
+    while time.time() < deadline:
+        if dismiss_sign_in_to_chrome_prompt(driver):
+            return
+        time.sleep(1.5)
+
+
+def _group_row_matches(group_number, link_text):
+    """True if link text (e.g. 'ჯგუფი 1.1 - (27)') corresponds to the requested group number."""
+    if not link_text or not group_number:
+        return False
+    # Match "ჯგუფი GROUP_NUMBER" so "2" doesn't match "2.1"
+    escaped = re.escape(group_number)
+    pattern = r"ჯგუფი\s+" + escaped + r"(?:\s|-|\()"
+    return bool(re.search(pattern, link_text))
+
+
+# Result of trying to choose a group on the current page
+ALREADY_CHOSEN = "already_chosen"
+CLICKED = "clicked"
+NOT_CLICKABLE = "not_clickable"
+NOT_FOUND = "not_found"
+
+
+def try_choose_group_on_page(driver, wait, group_number):
+    """
+    On current page, find row for group_number and try to click 'არჩევა'.
+    Returns ALREADY_CHOSEN | CLICKED | NOT_CLICKABLE | NOT_FOUND.
+    """
+    if not group_number:
+        return NOT_FOUND
+    try:
+        try:
+            wait.until(EC.presence_of_element_located((By.CSS_SELECTOR, "a.group_title")))
+        except Exception:
+            pass
+        group_links = driver.find_elements(By.CSS_SELECTOR, "a.group_title")
+        target_row = None
+        for link in group_links:
+            try:
+                text = (link.text or "").strip()
+                if _group_row_matches(group_number, text):
+                    target_row = link.find_element(By.XPATH, "./ancestor::tr[1]")
+                    break
+            except Exception:
+                continue
+        if not target_row:
+            return NOT_FOUND
+        # Skip if this course is already chosen this semester
+        try:
+            already_chosen_el = target_row.find_elements(
+                By.CSS_SELECTOR,
+                "span[data-original-title*='უკვე არჩეული'], a.chooseGroup[data-msg*='უკვე არჩეული']"
+            )
+            if already_chosen_el:
+                return ALREADY_CHOSEN
+        except Exception:
+            pass
+        # Only click the *clickable* "არჩევა" (btn-primary)
+        try:
+            choose_btn = target_row.find_element(
+                By.CSS_SELECTOR,
+                "a.chooseGroup.btn-primary:not([disabled])"
+            )
+        except Exception:
+            return NOT_CLICKABLE
+        choose_btn.click()
+        time.sleep(0.5)
+        body = driver.find_element(By.TAG_NAME, "body")
+        for _ in range(5):
+            body.send_keys(Keys.RETURN)
+            time.sleep(0.3)
+        return CLICKED
+    except Exception:
+        return NOT_CLICKABLE
+
+
+def open_course_tabs(driver, wait, course_group_list):
+    """Open one tab per (url, group). Returns list of (window_handle, url, group_number)."""
+    if not course_group_list:
+        return []
+    result = []
+    for i, (url, group) in enumerate(course_group_list):
+        if i == 0:
+            driver.get(url)
+        else:
+            driver.execute_script("window.open('');")
+            driver.switch_to.window(driver.window_handles[-1])
+            driver.get(url)
+        try:
+            wait.until(EC.presence_of_element_located((By.CSS_SELECTOR, "a.group_title")))
+        except Exception:
+            pass
+        result.append((driver.current_window_handle, url, group))
+    return result
+
+
+def click_login(driver, wait):
+    try:
+        el = wait.until(EC.element_to_be_clickable((By.CSS_SELECTOR, LOGIN_SELECTOR)))
+        el.click()
+        print("Clicked login")
+        time.sleep(0.5)
+        return True
+    except Exception:
+        return False
+
+
+def click_active_button(driver, wait):
+    try:
+        buttons = driver.find_elements(By.CSS_SELECTOR, BUTTONS_SELECTOR)
+        for btn in buttons:
+            if not btn.is_displayed():
+                continue
+            classes = btn.get_attribute("class") or ""
+            if ACTIVE_BUTTON_CLASS and ACTIVE_BUTTON_CLASS in classes:
+                btn.click()
+                print("Clicked action button")
+                return True
+        # If no “active” class, click first visible button
+        for btn in buttons:
+            if btn.is_displayed() and btn.is_enabled():
+                btn.click()
+                print("Clicked first visible action button")
+                return True
+    except Exception:
+        pass
+    return False
+
+
+def click_bookmark(driver, wait):
+    try:
+        el = driver.find_element(By.CSS_SELECTOR, BOOKMARK_SELECTOR)
+        if el.is_displayed() and el.is_enabled():
+            el.click()
+            print("Clicked bookmark")
+            return True
+    except Exception:
+        pass
+    return False
+
+
+def wait_until_chooser_resumed():
+    """Block until the user resumes the chooser from the dashboard (paused state is stored in DB)."""
+    while get_chooser_paused():
+        time.sleep(1.5)
+
+
+def main():
+    wait_until_chooser_resumed()
+    log_activity("Chooser resumed", "Starting browser")
+    driver = create_driver()
+    wait = WebDriverWait(driver, timeout=10)
+
+    try:
+        log_activity("Browser started", "Opening classroom.btu.edu.ge")
+        driver.get(START_URL)
+        time.sleep(2)
+        wait_for_google_login(driver, wait)
+        log_activity("Login done", "Proceeding to courses")
+
+        if get_single_tab():
+            # One tab: cycle through courses (no tab switching, no focus stealing)
+            while True:
+                wait_until_chooser_resumed()
+                course_group_list = _load_course_list()
+                if not course_group_list:
+                    print("No courses to choose. Add courses from the dashboard (Courses to auto-choose).")
+                    log_activity("No targets in dashboard", "Idle")
+                    time.sleep(5)
+                    continue
+                done = [False] * len(course_group_list)
+                print(f"Single-tab mode: cycling through {len(course_group_list)} course(s) in one tab.")
+                log_activity("Started single-tab mode", f"{len(course_group_list)} course(s)")
+                dismiss_sign_in_to_chrome_prompt(driver)
+                for i, (url, group) in enumerate(course_group_list):
+                    if done[i]:
+                        continue
+                    try:
+                        driver.get(url)
+                        try:
+                            wait.until(EC.presence_of_element_located((By.CSS_SELECTOR, "a.group_title")))
+                        except Exception:
+                            pass
+                        status = try_choose_group_on_page(driver, wait, group)
+                        if status == ALREADY_CHOSEN:
+                            print(f"Course {i + 1} (group {group}): already chosen. Done.")
+                            log_activity("Already chosen", f"Course {i + 1} group {group}")
+                            _notify_chooser_success(url, group, already=True)
+                            done[i] = True
+                        elif status == CLICKED:
+                            print(f"Course {i + 1} (group {group}): clicked არჩევა and confirmed. Done.")
+                            log_activity("Clicked არჩევა and confirmed", f"Course {i + 1} group {group}")
+                            _notify_chooser_success(url, group, already=False)
+                            done[i] = True
+                        elif status == NOT_CLICKABLE:
+                            sleep_sec = get_chooser_retry_seconds() + random() * 0.5
+                            print(f"Course {i + 1} (group {group}): not clickable, retry in {sleep_sec:.1f}s")
+                            log_activity("Not clickable, retrying", f"Course {i + 1} group {group}")
+                            time.sleep(sleep_sec)
+                        else:
+                            time.sleep(get_chooser_retry_seconds() + random() * 0.5)
+                    except Exception as e:
+                        print(f"Course {i + 1} error: {e}")
+                        log_activity("Error", f"Course {i + 1}: {e}")
+                        time.sleep(get_chooser_retry_seconds() + random() * 0.5)
+                if all(done):
+                    print("All courses done. Keeping browser open until you close it.")
+                    log_activity("All courses done", "Keeping browser open")
+                    time.sleep(5)
+                else:
+                    time.sleep(get_chooser_retry_seconds() + random() * 0.5)
+        else:
+            # Multi-tab: one tab per course (may steal focus when switching)
+            course_group_list = _load_course_list()
+            if not course_group_list:
+                print("No courses to choose. Add courses from the dashboard (Courses to auto-choose).")
+                log_activity("No targets in dashboard", "Idle")
+                while True:
+                    time.sleep(5)
+                return
+            print(f"Opening {len(course_group_list)} course tab(s)...")
+            log_activity("Opening tabs", f"{len(course_group_list)} tab(s)")
+            tabs = open_course_tabs(driver, wait, course_group_list)
+            done = [False] * len(course_group_list)
+            while True:
+                wait_until_chooser_resumed()
+                dismiss_sign_in_to_chrome_prompt(driver)
+                for i, (handle, url, group) in enumerate(tabs):
+                    if done[i]:
+                        continue
+                    try:
+                        driver.switch_to.window(handle)
+                        status = try_choose_group_on_page(driver, wait, group)
+                        if status == ALREADY_CHOSEN:
+                            print(f"Tab {i + 1} (group {group}): already chosen. Done.")
+                            log_activity("Already chosen", f"Tab {i + 1} group {group}")
+                            _notify_chooser_success(url, group, already=True)
+                            done[i] = True
+                        elif status == CLICKED:
+                            print(f"Tab {i + 1} (group {group}): clicked არჩევა and confirmed. Done.")
+                            log_activity("Clicked არჩევა and confirmed", f"Tab {i + 1} group {group}")
+                            _notify_chooser_success(url, group, already=False)
+                            done[i] = True
+                        elif status == NOT_CLICKABLE:
+                            driver.refresh()
+                            sleep_sec = get_chooser_retry_seconds() + random() * 0.5
+                            print(f"Tab {i + 1} (group {group}): not clickable, refresh and retry in {sleep_sec:.1f}s")
+                            log_activity("Not clickable, refresh", f"Tab {i + 1} group {group}")
+                            time.sleep(sleep_sec)
+                        else:
+                            driver.refresh()
+                            time.sleep(get_chooser_retry_seconds() + random() * 0.5)
+                    except Exception as e:
+                        print(f"Tab {i + 1} error: {e}")
+                        log_activity("Error", f"Tab {i + 1}: {e}")
+                        try:
+                            driver.refresh()
+                        except Exception:
+                            pass
+                        time.sleep(get_chooser_retry_seconds() + random() * 0.5)
+                if all(done):
+                    print("All courses done. Keeping browser open until you close it.")
+                    log_activity("All courses done", "Keeping browser open")
+                    time.sleep(5)
+                else:
+                    time.sleep(get_chooser_retry_seconds() + random() * 0.5)
+    finally:
+        driver.quit()
+
+
+def run_dashboard():
+    """Start Flask dashboard (activity, courses, notifications). Background sync starts automatically."""
+    from db import init_db
+    init_db()
+    from app_dashboard import app, start_background_sync
+    start_background_sync()
+    port = int(os.environ.get("PORT", "5001"))
+    app.run(host="0.0.0.0", port=port, debug=False, threaded=True, use_reloader=False)
+
+
+if __name__ == "__main__":
+    # Start dashboard in background so one command runs both chooser + dashboard
+    port = int(os.environ.get("PORT", "5001"))
+    dash = threading.Thread(target=run_dashboard, daemon=True)
+    dash.start()
+    time.sleep(1.2)
+    print(f"Dashboard: http://127.0.0.1:{port}")
+    # Run chooser in main thread (browser opens here)
+    main()

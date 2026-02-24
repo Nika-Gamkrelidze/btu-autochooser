@@ -1,0 +1,515 @@
+"""
+SQLite DB for courses, groups, and activity log. Used by main.py (activity) and dashboard (CRUD + discovery).
+"""
+import json
+import os
+import sqlite3
+from contextlib import contextmanager
+from datetime import datetime
+
+DB_PATH = os.environ.get("BTU_DB_PATH", "").strip() or os.path.join(
+    os.path.dirname(os.path.abspath(__file__)), "btu.db"
+)
+
+
+@contextmanager
+def get_connection():
+    conn = sqlite3.connect(DB_PATH)
+    conn.row_factory = sqlite3.Row
+    try:
+        yield conn
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def init_db():
+    with get_connection() as conn:
+        conn.executescript("""
+            CREATE TABLE IF NOT EXISTS courses (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                url TEXT UNIQUE NOT NULL,
+                name TEXT,
+                semester_text TEXT,
+                course_code TEXT,
+                discovered_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS groups (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                course_id INTEGER NOT NULL REFERENCES courses(id) ON DELETE CASCADE,
+                group_number TEXT NOT NULL,
+                lecturer_name TEXT,
+                capacity INTEGER,
+                extra TEXT,
+                created_at TEXT NOT NULL,
+                UNIQUE(course_id, group_number)
+            );
+            CREATE TABLE IF NOT EXISTS activity_log (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                created_at TEXT NOT NULL,
+                message TEXT NOT NULL,
+                detail TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_activity_created ON activity_log(created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_courses_name ON courses(name);
+            CREATE INDEX IF NOT EXISTS idx_groups_course ON groups(course_id);
+            CREATE TABLE IF NOT EXISTS discovery_state (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS notifications (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                created_at TEXT NOT NULL,
+                course_id INTEGER,
+                course_url TEXT,
+                course_name TEXT,
+                change_type TEXT NOT NULL,
+                before_json TEXT,
+                after_json TEXT,
+                message TEXT
+            );
+            CREATE INDEX IF NOT EXISTS idx_notifications_created ON notifications(created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_notifications_change_type ON notifications(change_type);
+            CREATE TABLE IF NOT EXISTS chooser_targets (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                course_url TEXT NOT NULL,
+                group_number TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+        """)
+    with get_connection() as conn:
+        row = conn.execute("SELECT 1 FROM discovery_state WHERE key = ?", ("last_processed_id",)).fetchone()
+        if not row:
+            conn.execute(
+                "INSERT OR IGNORE INTO discovery_state (key, value, updated_at) VALUES (?, ?, ?)",
+                ("last_processed_id", "0", (datetime.utcnow().isoformat() + "Z")),
+            )
+        row = conn.execute("SELECT 1 FROM discovery_state WHERE key = ?", ("chooser_paused",)).fetchone()
+        if not row:
+            conn.execute(
+                "INSERT OR IGNORE INTO discovery_state (key, value, updated_at) VALUES (?, ?, ?)",
+                ("chooser_paused", "1", (datetime.utcnow().isoformat() + "Z")),
+            )
+        row = conn.execute("SELECT 1 FROM discovery_state WHERE key = ?", ("discovery_paused",)).fetchone()
+        if not row:
+            conn.execute(
+                "INSERT OR IGNORE INTO discovery_state (key, value, updated_at) VALUES (?, ?, ?)",
+                ("discovery_paused", "0", (datetime.utcnow().isoformat() + "Z")),
+            )
+
+
+_SETTINGS_PREFIX = "setting_"
+
+
+def get_setting(key: str, default: str = None) -> str:
+    """Get a dashboard setting from DB. Returns default if not set."""
+    with get_connection() as conn:
+        row = conn.execute(
+            "SELECT value FROM discovery_state WHERE key = ?",
+            (_SETTINGS_PREFIX + key,),
+        ).fetchone()
+        if row and row["value"] is not None:
+            return row["value"].strip()
+        return default
+
+
+def set_setting(key: str, value: str):
+    now = datetime.utcnow().isoformat() + "Z"
+    with get_connection() as conn:
+        conn.execute(
+            "INSERT INTO discovery_state (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            (_SETTINGS_PREFIX + key, str(value).strip(), now),
+        )
+
+
+def get_chooser_retry_seconds() -> float:
+    v = get_setting("chooser_retry_seconds")
+    if v is not None:
+        try:
+            return max(0.3, min(10.0, float(v)))
+        except (ValueError, TypeError):
+            pass
+    try:
+        return max(0.3, min(10.0, float(os.environ.get("CHOOSER_RETRY_SECONDS", "1.0").strip())))
+    except (ValueError, TypeError):
+        return 1.0
+
+
+def get_discovery_start_id() -> int:
+    v = get_setting("discovery_start_id")
+    if v is not None:
+        try:
+            return int(v)
+        except (ValueError, TypeError):
+            pass
+    try:
+        return int(os.environ.get("DISCOVERY_START_ID", "1").strip())
+    except (ValueError, TypeError):
+        return 1
+
+
+def get_discovery_end_id() -> int:
+    v = get_setting("discovery_end_id")
+    if v is not None:
+        try:
+            return int(v)
+        except (ValueError, TypeError):
+            pass
+    try:
+        return int(os.environ.get("DISCOVERY_END_ID", "800").strip())
+    except (ValueError, TypeError):
+        return 800
+
+
+def get_single_tab() -> bool:
+    v = get_setting("single_tab")
+    if v is not None:
+        return v.lower() in ("1", "true", "yes")
+    return os.environ.get("SINGLE_TAB", "").strip().lower() in ("1", "true", "yes")
+
+
+def get_headless() -> bool:
+    v = get_setting("headless")
+    if v is not None:
+        return v.lower() in ("1", "true", "yes")
+    return os.environ.get("HEADLESS", "").strip().lower() in ("1", "true", "yes")
+
+
+def get_all_settings() -> dict:
+    """Return current effective values for dashboard (from DB or env)."""
+    return {
+        "chooser_retry_seconds": get_chooser_retry_seconds(),
+        "discovery_start_id": get_discovery_start_id(),
+        "discovery_end_id": get_discovery_end_id(),
+        "single_tab": get_single_tab(),
+        "headless": get_headless(),
+    }
+
+
+def get_settings_for_edit() -> dict:
+    """Return current effective values for the edit form (strings)."""
+    return {
+        "chooser_retry_seconds": str(get_chooser_retry_seconds()),
+        "discovery_start_id": str(get_discovery_start_id()),
+        "discovery_end_id": str(get_discovery_end_id()),
+        "single_tab": "1" if get_single_tab() else "0",
+        "headless": "1" if get_headless() else "0",
+    }
+
+
+def set_settings_from_dict(data: dict):
+    """Save settings from dashboard. Keys: chooser_retry_seconds, discovery_start_id, discovery_end_id, single_tab, headless."""
+    for key in ("chooser_retry_seconds", "discovery_start_id", "discovery_end_id", "single_tab", "headless"):
+        if key in data and data[key] is not None:
+            v = data[key]
+            if isinstance(v, bool):
+                set_setting(key, "1" if v else "0")
+            else:
+                set_setting(key, str(v).strip())
+
+
+def get_last_processed_id(default: int = 0) -> int:
+    with get_connection() as conn:
+        row = conn.execute("SELECT value FROM discovery_state WHERE key = ?", ("last_processed_id",)).fetchone()
+        if not row:
+            return default
+        try:
+            return int(row["value"])
+        except (ValueError, TypeError):
+            return default
+
+
+def set_last_processed_id(course_id: int):
+    now = datetime.utcnow().isoformat() + "Z"
+    with get_connection() as conn:
+        conn.execute(
+            "INSERT INTO discovery_state (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            ("last_processed_id", str(course_id), now),
+        )
+
+
+def get_chooser_paused() -> bool:
+    with get_connection() as conn:
+        row = conn.execute("SELECT value FROM discovery_state WHERE key = ?", ("chooser_paused",)).fetchone()
+        if not row:
+            return True
+        return (row["value"] or "").strip() in ("1", "true", "yes")
+
+
+def set_chooser_paused(paused: bool):
+    now = datetime.utcnow().isoformat() + "Z"
+    value = "1" if paused else "0"
+    with get_connection() as conn:
+        conn.execute(
+            "INSERT INTO discovery_state (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            ("chooser_paused", value, now),
+        )
+
+
+def get_discovery_paused() -> bool:
+    with get_connection() as conn:
+        row = conn.execute("SELECT value FROM discovery_state WHERE key = ?", ("discovery_paused",)).fetchone()
+        if not row:
+            return False
+        return (row["value"] or "").strip() in ("1", "true", "yes")
+
+
+def set_discovery_paused(paused: bool):
+    now = datetime.utcnow().isoformat() + "Z"
+    value = "1" if paused else "0"
+    with get_connection() as conn:
+        conn.execute(
+            "INSERT INTO discovery_state (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            ("discovery_paused", value, now),
+        )
+
+
+def get_course_groups_snapshot(course_id: int) -> list:
+    """Return list of dicts {group_number, lecturer_name, capacity, schedule?} for comparison."""
+    with get_connection() as conn:
+        rows = conn.execute(
+            "SELECT group_number, lecturer_name, capacity, extra FROM groups WHERE course_id = ? ORDER BY group_number",
+            (course_id,),
+        ).fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            if d.get("extra"):
+                try:
+                    ex = json.loads(d["extra"]) if isinstance(d["extra"], str) else d["extra"]
+                    d["schedule"] = ex.get("schedule") if isinstance(ex, dict) else None
+                except (TypeError, ValueError):
+                    d["schedule"] = None
+            else:
+                d["schedule"] = None
+            out.append(d)
+        return out
+
+
+def _schedule_key(schedule: list) -> str:
+    """Normalize schedule list to a comparable string."""
+    if not schedule:
+        return ""
+    items = []
+    for s in (schedule or []):
+        if isinstance(s, dict):
+            items.append((s.get("day") or "", s.get("time") or "", s.get("room") or ""))
+        else:
+            items.append(("", "", ""))
+    items.sort()
+    return json.dumps(items, sort_keys=True)
+
+
+def _group_tuple(g: dict) -> tuple:
+    """Normalize a group dict to a hashable tuple for set comparison. Ignores order and DOM duplicates."""
+    return (
+        (str(g.get("group_number") or "")).strip(),
+        (str(g.get("lecturer_name") or "")).strip(),
+        int(g.get("capacity") or 0),
+        _schedule_key(g.get("schedule")),
+    )
+
+
+def groups_equal(before: list, after: list) -> bool:
+    """Compare two group lists by content only: same set of (group_number, lecturer_name, capacity).
+    Order and DOM duplicates (same group repeated) do not count as changes."""
+    set_before = {_group_tuple(g) for g in before}
+    set_after = {_group_tuple(g) for g in after}
+    return set_before == set_after
+
+
+def add_notification(course_id: int, course_url: str, course_name: str, change_type: str, before_json: list = None, after_json: list = None, message: str = None):
+    now = datetime.utcnow().isoformat() + "Z"
+    b = json.dumps(before_json) if before_json is not None else None
+    a = json.dumps(after_json) if after_json is not None else None
+    with get_connection() as conn:
+        conn.execute(
+            """INSERT INTO notifications (created_at, course_id, course_url, course_name, change_type, before_json, after_json, message)
+               VALUES (?, ?, ?, ?, ?, ?, ?, ?)""",
+            (now, course_id or None, course_url or "", course_name or "", change_type, b, a, message or ""),
+        )
+
+
+def get_notifications(since_id: int = 0, limit: int = 50, change_type: str = None):
+    """Return notifications with id > since_id, newest first. If change_type is set, filter by it (e.g. 'updated', 'new', 'chooser_success')."""
+    with get_connection() as conn:
+        if change_type:
+            rows = conn.execute(
+                "SELECT id, created_at, course_id, course_url, course_name, change_type, before_json, after_json, message FROM notifications WHERE id > ? AND change_type = ? ORDER BY id DESC LIMIT ?",
+                (since_id, change_type, limit),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                "SELECT id, created_at, course_id, course_url, course_name, change_type, before_json, after_json, message FROM notifications WHERE id > ? ORDER BY id DESC LIMIT ?",
+                (since_id, limit),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def log_activity(message: str, detail: str = None):
+    try:
+        with get_connection() as conn:
+            conn.execute(
+                "INSERT INTO activity_log (created_at, message, detail) VALUES (?, ?, ?)",
+                (datetime.utcnow().isoformat() + "Z", message, detail),
+            )
+    except Exception:
+        pass
+
+
+def get_activities(limit: int = 100):
+    with get_connection() as conn:
+        rows = conn.execute(
+            "SELECT id, created_at, message, detail FROM activity_log ORDER BY created_at DESC LIMIT ?",
+            (limit,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def upsert_course(url: str, name: str = None, semester_text: str = None, course_code: str = None):
+    now = datetime.utcnow().isoformat() + "Z"
+    with get_connection() as conn:
+        cur = conn.execute(
+            "SELECT id FROM courses WHERE url = ?", (url,)
+        ).fetchone()
+        if cur:
+            conn.execute(
+                "UPDATE courses SET name = ?, semester_text = ?, course_code = ?, updated_at = ? WHERE id = ?",
+                (name or "", semester_text or "", course_code or "", now, cur["id"]),
+            )
+            return cur["id"]
+        conn.execute(
+            "INSERT INTO courses (url, name, semester_text, course_code, discovered_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)",
+            (url, name or "", semester_text or "", course_code or "", now, now),
+        )
+        return conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+
+
+def upsert_group(course_id: int, group_number: str, lecturer_name: str = None, capacity: int = None, extra: dict = None):
+    now = datetime.utcnow().isoformat() + "Z"
+    extra_s = json.dumps(extra) if extra else None
+    with get_connection() as conn:
+        conn.execute(
+            """INSERT INTO groups (course_id, group_number, lecturer_name, capacity, extra, created_at)
+               VALUES (?, ?, ?, ?, ?, ?)
+               ON CONFLICT(course_id, group_number) DO UPDATE SET
+                 lecturer_name = excluded.lecturer_name,
+                 capacity = excluded.capacity,
+                 extra = excluded.extra""",
+            (course_id, group_number, lecturer_name or "", capacity, extra_s, now),
+        )
+
+
+def delete_groups_for_course(course_id: int):
+    with get_connection() as conn:
+        conn.execute("DELETE FROM groups WHERE course_id = ?", (course_id,))
+
+
+def get_courses(search: str = None, limit: int = 500):
+    with get_connection() as conn:
+        if search and search.strip():
+            q = "%" + search.strip() + "%"
+            rows = conn.execute(
+                """SELECT c.id, c.url, c.name, c.semester_text, c.course_code, c.discovered_at, c.updated_at,
+                          (SELECT COUNT(*) FROM groups g WHERE g.course_id = c.id) AS groups_count
+                   FROM courses c WHERE c.name LIKE ? OR c.course_code LIKE ? OR c.url LIKE ? ORDER BY c.name LIMIT ?""",
+                (q, q, q, limit),
+            ).fetchall()
+        else:
+            rows = conn.execute(
+                """SELECT c.id, c.url, c.name, c.semester_text, c.course_code, c.discovered_at, c.updated_at,
+                          (SELECT COUNT(*) FROM groups g WHERE g.course_id = c.id) AS groups_count
+                   FROM courses c ORDER BY c.name LIMIT ?""",
+                (limit,),
+            ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def get_course_with_groups(course_id: int):
+    with get_connection() as conn:
+        row = conn.execute("SELECT id, url, name, semester_text, course_code, discovered_at, updated_at FROM courses WHERE id = ?", (course_id,)).fetchone()
+        if not row:
+            return None
+        course = dict(row)
+        groups = conn.execute(
+            "SELECT id, group_number, lecturer_name, capacity, extra FROM groups WHERE course_id = ? ORDER BY group_number",
+            (course_id,),
+        ).fetchall()
+        group_list = []
+        for g in groups:
+            d = dict(g)
+            if d.get("extra"):
+                try:
+                    ex = json.loads(d["extra"]) if isinstance(d["extra"], str) else d["extra"]
+                    d["schedule"] = ex.get("schedule") if isinstance(ex, dict) else []
+                except (TypeError, ValueError):
+                    d["schedule"] = []
+            else:
+                d["schedule"] = []
+            group_list.append(d)
+        course["groups"] = group_list
+        return course
+
+
+def get_course_id_by_url(url: str):
+    with get_connection() as conn:
+        row = conn.execute("SELECT id FROM courses WHERE url = ?", (url,)).fetchone()
+        return row["id"] if row else None
+
+
+def get_course_name_by_url(url: str):
+    """Return course name for URL if in DB, else None."""
+    with get_connection() as conn:
+        row = conn.execute("SELECT name FROM courses WHERE url = ?", (url,)).fetchone()
+        return (row["name"] or "").strip() or None if row else None
+
+
+def get_chooser_targets():
+    """Return list of dicts {id, course_url, group_number, created_at} for dashboard; for main.py use (url, group) tuples."""
+    with get_connection() as conn:
+        rows = conn.execute(
+            "SELECT id, course_url, group_number, created_at FROM chooser_targets ORDER BY id ASC"
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def get_chooser_targets_enriched():
+    """Return targets with course name, lecturer, and schedule for the chosen group (for dashboard display)."""
+    targets = get_chooser_targets()
+    enriched = []
+    for t in targets:
+        out = dict(t)
+        out["course_name"] = None
+        out["lecturer_name"] = None
+        out["schedule"] = []
+        course_id = get_course_id_by_url(t["course_url"])
+        if course_id:
+            course = get_course_with_groups(course_id)
+            if course:
+                out["course_name"] = (course.get("name") or "").strip() or None
+                out["course_code"] = (course.get("course_code") or "").strip() or None
+                grp_num = (t.get("group_number") or "").strip()
+                for g in (course.get("groups") or []):
+                    if (g.get("group_number") or "").strip() == grp_num:
+                        out["lecturer_name"] = (g.get("lecturer_name") or "").strip() or None
+                        out["schedule"] = g.get("schedule") or []
+                        break
+        enriched.append(out)
+    return enriched
+
+
+def add_chooser_target(course_url: str, group_number: str):
+    now = datetime.utcnow().isoformat() + "Z"
+    with get_connection() as conn:
+        conn.execute(
+            "INSERT INTO chooser_targets (course_url, group_number, created_at) VALUES (?, ?, ?)",
+            (course_url.strip(), str(group_number).strip(), now),
+        )
+        return conn.execute("SELECT last_insert_rowid()").fetchone()[0]
+
+
+def delete_chooser_target(target_id: int):
+    with get_connection() as conn:
+        conn.execute("DELETE FROM chooser_targets WHERE id = ?", (target_id,))
