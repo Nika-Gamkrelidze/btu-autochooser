@@ -6,6 +6,7 @@ Uses Google sign-in for classroom.btu.edu.ge.
 
 import os
 import re
+import subprocess
 import threading
 import time
 from random import random
@@ -48,6 +49,7 @@ except ImportError:
         return os.environ.get("SINGLE_TAB", "").strip().lower() in ("1", "true", "yes")
 
 from selenium import webdriver
+from selenium.common.exceptions import WebDriverException
 from selenium.webdriver.chrome.options import Options
 from selenium.webdriver.chrome.service import Service
 from selenium.webdriver.common.by import By
@@ -104,12 +106,43 @@ RUN_DURATION_SECONDS = None
 # HEADLESS, SINGLE_TAB, CHOOSER_RETRY_SECONDS: read from dashboard DB (get_headless, get_single_tab, get_chooser_retry_seconds) with .env fallback.
 
 
+def _clear_chromedriver_quarantine(path):
+    """On macOS, remove quarantine so chromedriver can be executed (avoids 'Can not connect to the Service')."""
+    if not path or not os.path.exists(path):
+        return
+    try:
+        subprocess.run(["xattr", "-cr", path], capture_output=True, timeout=5)
+    except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
+        pass
+
+
+def _clear_chromedriver_cache_and_redownload():
+    """Remove cached chromedriver so the next install() fetches a fresh binary (can fix corrupted/quarantined cache)."""
+    import shutil
+    wdm = os.path.expanduser("~/.wdm/drivers/chromedriver")
+    if os.path.exists(wdm):
+        try:
+            shutil.rmtree(wdm)
+        except Exception:
+            pass
+
+
 def create_driver():
     options = Options()
     if get_headless():
         options.add_argument("--headless=new")
     options.add_argument("--no-sandbox")
     options.add_argument("--disable-dev-shm-usage")
+    # Reduce memory use for long-running sessions
+    options.add_argument("--disable-gpu")
+    options.add_argument("--disable-software-rasterizer")
+    options.add_argument("--disable-extensions")
+    options.add_argument("--disable-background-networking")
+    options.add_argument("--no-first-run")
+    options.add_argument("--disable-default-apps")
+    options.add_argument("--disable-sync")
+    options.add_argument("--metrics-recording-only")
+    options.add_argument("--mute-audio")
     # Reduce "Sign in to Chrome?" prompt (sync/profile sign-in)
     options.add_experimental_option("prefs", {
         "signin.allowed_on_next_startup": False,
@@ -119,8 +152,42 @@ def create_driver():
     if CHROME_USER_DATA_DIR:
         options.add_argument(f"--user-data-dir={CHROME_USER_DATA_DIR}")
         options.add_argument("--profile-directory=Default")
-    service = Service(ChromeDriverManager().install())
-    return webdriver.Chrome(service=service, options=options)
+    # Docker/Chromium: use system binary when CHROME_BIN and CHROMEDRIVER_PATH are set
+    chrome_bin = os.environ.get("CHROME_BIN", "").strip()
+    chromedriver_path = os.environ.get("CHROMEDRIVER_PATH", "").strip()
+    if chrome_bin:
+        options.binary_location = chrome_bin
+    if chromedriver_path:
+        return webdriver.Chrome(service=Service(chromedriver_path), options=options)
+    driver_path = ChromeDriverManager().install()
+    _clear_chromedriver_quarantine(driver_path)
+    try:
+        return webdriver.Chrome(service=Service(driver_path), options=options)
+    except WebDriverException as e:
+        err = str(e)
+        if "Can not connect to the Service" not in err:
+            raise
+        print("Chromedriver failed to start (often macOS quarantine). Clearing quarantine and retrying...")
+        _clear_chromedriver_quarantine(os.path.dirname(driver_path))
+        wdm_cache = os.path.expanduser("~/.wdm/drivers/chromedriver")
+        if os.path.exists(wdm_cache):
+            _clear_chromedriver_quarantine(wdm_cache)
+        try:
+            return webdriver.Chrome(service=Service(driver_path), options=options)
+        except WebDriverException:
+            pass
+        print("Retry failed. Clearing chromedriver cache and re-downloading...")
+        _clear_chromedriver_cache_and_redownload()
+        driver_path = ChromeDriverManager().install()
+        _clear_chromedriver_quarantine(driver_path)
+        try:
+            return webdriver.Chrome(service=Service(driver_path), options=options)
+        except WebDriverException:
+            print(
+                "Chromedriver still failing. Run in Terminal:  xattr -cr ~/.wdm/drivers/chromedriver\n"
+                "If a security dialog appeared, click Allow. Then restart this app."
+            )
+            raise
 
 
 def wait_for_google_login(driver, wait, max_wait_2fa_seconds=None):
@@ -507,7 +574,8 @@ def run_dashboard():
     """Start Flask dashboard (activity, courses, notifications). Background sync starts automatically."""
     from db import init_db
     init_db()
-    from app_dashboard import app, start_background_sync
+    from app_dashboard import app, start_background_sync, setup_dashboard
+    setup_dashboard()
     start_background_sync()
     port = int(os.environ.get("PORT", "5001"))
     app.run(host="0.0.0.0", port=port, debug=False, threaded=True, use_reloader=False)
@@ -520,5 +588,18 @@ if __name__ == "__main__":
     dash.start()
     time.sleep(1.2)
     print(f"Dashboard: http://127.0.0.1:{port}")
-    # Run chooser in main thread (browser opens here)
-    main()
+    # Run chooser in main thread; retry on chromedriver failure so dashboard stays up
+    while True:
+        try:
+            main()
+            break
+        except WebDriverException as e:
+            if "Can not connect to the Service" in str(e):
+                print(
+                    "\nChooser could not start chromedriver. Dashboard is still running at http://127.0.0.1:{port}\n"
+                    "In another Terminal run:  xattr -cr ~/.wdm/drivers/chromedriver\n"
+                    "If macOS showed a security dialog, click Allow for chromedriver. Retrying in 60s...\n"
+                )
+                time.sleep(60)
+            else:
+                raise

@@ -6,6 +6,8 @@ import json
 import os
 import subprocess
 import sys
+import threading
+import time
 
 try:
     from dotenv import load_dotenv
@@ -32,6 +34,8 @@ from db import (
     delete_chooser_target,
     get_settings_for_edit,
     set_settings_from_dict,
+    prune_old_activity_log,
+    prune_old_notifications,
 )
 
 app = Flask(__name__)
@@ -1140,8 +1144,31 @@ def api_notifications_stream():
     return Response(gen(), mimetype="text/event-stream", headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"})
 
 
+def _prune_loop(interval_seconds=3600, keep_days=7):
+    """Background: prune old activity_log and notifications every interval_seconds to limit RAM/disk."""
+    while True:
+        time.sleep(interval_seconds)
+        try:
+            prune_old_activity_log(keep_days)
+            prune_old_notifications(keep_days)
+        except Exception:
+            pass
+
+
+def setup_dashboard():
+    """Run once before serving: prune old data and start periodic prune daemon (reduces long-run RAM use)."""
+    try:
+        prune_old_activity_log(7)
+        prune_old_notifications(7)
+    except Exception:
+        pass
+    daemon = threading.Thread(target=_prune_loop, kwargs={"interval_seconds": 3600, "keep_days": 7}, daemon=True)
+    daemon.start()
+
+
 if __name__ == "__main__":
     init_db()
+    setup_dashboard()
     start_background_sync()
     # Default 5001: macOS often uses 5000 for AirPlay Receiver
     port = int(os.environ.get("PORT", "5001"))

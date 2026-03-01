@@ -368,6 +368,32 @@ def get_activities(limit: int = 100):
         return [dict(r) for r in rows]
 
 
+def prune_old_activity_log(keep_days: int = 7):
+    """Delete activity_log rows older than keep_days to limit DB size and memory use."""
+    try:
+        with get_connection() as conn:
+            cur = conn.execute(
+                "DELETE FROM activity_log WHERE created_at < datetime('now', ?)",
+                (f"-{keep_days} days",),
+            )
+            return cur.rowcount
+    except Exception:
+        return 0
+
+
+def prune_old_notifications(keep_days: int = 7):
+    """Delete notifications older than keep_days to limit DB size and memory use."""
+    try:
+        with get_connection() as conn:
+            cur = conn.execute(
+                "DELETE FROM notifications WHERE created_at < datetime('now', ?)",
+                (f"-{keep_days} days",),
+            )
+            return cur.rowcount
+    except Exception:
+        return 0
+
+
 def upsert_course(url: str, name: str = None, semester_text: str = None, course_code: str = None):
     now = datetime.utcnow().isoformat() + "Z"
     with get_connection() as conn:

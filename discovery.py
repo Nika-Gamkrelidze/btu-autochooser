@@ -3,6 +3,7 @@ Background discovery: crawl course IDs from DISCOVERY_START_ID to DISCOVERY_END_
 Tracks progress in DB (last_processed_id). New courses → insert + notify. Existing courses →
 compare groups; if changed, update DB + add notification (before/after). Runs until killed.
 """
+import gc
 import re
 import time
 
@@ -38,6 +39,8 @@ BASE_COURSE_URL = "https://classroom.btu.edu.ge/ge/student/me/course/index"
 
 # Check discovery_paused every N course IDs so pause takes effect during a lap
 DISCOVERY_PAUSE_CHECK_INTERVAL = 20
+# Run GC every N courses to limit long-run memory growth
+DISCOVERY_GC_INTERVAL = 150
 
 
 def wait_until_discovery_resumed():
@@ -139,13 +142,18 @@ def run_discovery_once(driver, wait, start_id: int, end_id: int, own_driver: boo
             continue
         if not is_non_empty_page(page_source):
             set_last_processed_id(cid)
+            del page_source
             continue
         try:
             course_name, semester_text, course_code, groups_list = parse_course_page(url, page_source)
         except Exception as e:
             log_activity("Discovery parse error", f"{url}: {e}")
             set_last_processed_id(cid)
+            del page_source
             continue
+        del page_source
+        if idx > 0 and idx % DISCOVERY_GC_INTERVAL == 0:
+            gc.collect()
         try:
             existing_id = get_course_id_by_url(url)
             if existing_id is None:

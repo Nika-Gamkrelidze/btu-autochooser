@@ -1,0 +1,21 @@
+services:
+  btu-autochooser:
+    build: .
+    container_name: btu-autochooser
+    ports:
+      - "5001:5001"
+    environment:
+      - GMAIL_USER=${GMAIL_USER}
+      - GMAIL_PASSWORD=${GMAIL_PASSWORD}
+      - HEADLESS=1
+      - SINGLE_TAB=1
+      - PORT=5001
+      - BTU_DB_PATH=/app/data/btu.db
+      - CHROME_BIN=/usr/bin/chromium
+      - CHROMEDRIVER_PATH=/usr/bin/chromedriver
+    volumes:
+      - btu-data:/app/data
+    restart: unless-stopped
+
+volumes:
+  btu-data:
