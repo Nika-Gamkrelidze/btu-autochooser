@@ -16,6 +16,21 @@ try:
     load_dotenv()
 except ImportError:
     pass
+def _get_gmail_credentials():
+    """Return (email, password) from DB (encrypted) or env. DB takes precedence."""
+    try:
+        from db import get_credentials
+        email, pwd = get_credentials()
+        if email and pwd:
+            return email, pwd
+    except ImportError:
+        pass
+    return (
+        os.environ.get("GMAIL_USER", "").strip(),
+        os.environ.get("GMAIL_PASSWORD", "").strip(),
+    )
+
+
 try:
     from db import (
         log_activity,
@@ -61,11 +76,7 @@ from webdriver_manager.chrome import ChromeDriverManager
 # --- Configuration ---
 START_URL = "https://classroom.btu.edu.ge"
 
-# Google login: set env vars so your password is never in code.
-# In terminal: export GMAIL_USER="you@gmail.com"  export GMAIL_PASSWORD="your-app-password"
-# For 2FA accounts use an App Password: https://myaccount.google.com/apppasswords
-GMAIL_USER = os.environ.get("GMAIL_USER", "").strip()
-GMAIL_PASSWORD = os.environ.get("GMAIL_PASSWORD", "").strip()
+# Google login: credentials from DB (dashboard) or env fallback. Password stored encrypted in DB.
 
 # Optional: use a Chrome profile where you're already logged into Google.
 # Leave empty to use a fresh profile (then we use GMAIL_* env to log in).
@@ -210,20 +221,21 @@ def wait_for_google_login(driver, wait, max_wait_2fa_seconds=None):
 
     # If we're on accounts.google.com and have credentials, fill the form
     if "accounts.google.com" in driver.current_url:
-        if not (GMAIL_USER and GMAIL_PASSWORD):
-            print("No GMAIL_USER/GMAIL_PASSWORD set. Log in manually in the browser.")
+        gmail_user, gmail_password = _get_gmail_credentials()
+        if not (gmail_user and gmail_password):
+            print("No credentials set. Configure in Dashboard (Settings → Google credentials) or set GMAIL_USER/GMAIL_PASSWORD. Log in manually in the browser.")
         else:
             try:
                 # Email step
                 email_inp = wait.until(EC.presence_of_element_located((By.CSS_SELECTOR, "input[type='email'], input[name='identifier']")))
                 email_inp.clear()
-                email_inp.send_keys(GMAIL_USER)
+                email_inp.send_keys(gmail_user)
                 email_inp.send_keys(Keys.RETURN)
                 time.sleep(2)
                 # Password step
                 pwd_inp = wait.until(EC.presence_of_element_located((By.CSS_SELECTOR, "input[type='password'], input[name='Passwd']")))
                 pwd_inp.clear()
-                pwd_inp.send_keys(GMAIL_PASSWORD)
+                pwd_inp.send_keys(gmail_password)
                 pwd_inp.send_keys(Keys.RETURN)
                 time.sleep(2)
                 print("Submitted Google email and password")

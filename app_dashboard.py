@@ -36,6 +36,8 @@ from db import (
     set_settings_from_dict,
     prune_old_activity_log,
     prune_old_notifications,
+    get_credentials_status,
+    set_credentials,
 )
 
 app = Flask(__name__)
@@ -386,6 +388,17 @@ INDEX_HTML = """<!DOCTYPE html>
 
     <div class="grid-2">
       <div class="controls-stack" id="controlsStack">
+        <div class="panel">
+          <h2>Google credentials (BTU login)</h2>
+          <p class="panel-desc">Stored encrypted in DB. Required for classroom.btu.edu.ge. For 2FA use an <a href="https://myaccount.google.com/apppasswords" target="_blank" rel="noopener">App Password</a>.</p>
+          <div id="credentialsStatus" class="sync-status"></div>
+          <div class="credentials-form" style="margin-top: 12px;">
+            <input type="email" id="credEmail" placeholder="BTU email (e.g. name@btu.edu.ge)" style="padding: 10px 14px; border-radius: 8px; border: 1px solid var(--border); background: var(--bg); color: var(--text); width: 100%; max-width: 360px; margin-bottom: 8px; display: block;">
+            <input type="password" id="credPassword" placeholder="Password or App Password" style="padding: 10px 14px; border-radius: 8px; border: 1px solid var(--border); background: var(--bg); color: var(--text); width: 100%; max-width: 360px; margin-bottom: 10px; display: block;">
+            <button type="button" class="btn btn-primary" onclick="saveCredentials()">Save credentials</button>
+            <span id="credentialsSaveStatus" class="sync-status" style="margin-left: 10px;"></span>
+          </div>
+        </div>
         <div class="panel">
           <h2>Course chooser</h2>
           <p class="panel-desc">Runs in the main process. Pause when you need the browser.</p>
@@ -922,6 +935,45 @@ INDEX_HTML = """<!DOCTYPE html>
         document.getElementById('discoveryStatus').textContent = paused ? 'Discovery is paused.' : 'Discovery is running.';
       });
     }
+    function loadCredentialsStatus() {
+      fetch('/api/credentials/status').then(function(r) { return r.json(); }).then(function(s) {
+        var el = document.getElementById('credentialsStatus');
+        if (s.configured) {
+          el.textContent = 'Configured: ' + s.email_preview;
+          el.style.color = 'var(--success)';
+        } else {
+          el.textContent = 'Not configured. Enter credentials below.';
+          el.style.color = 'var(--text-muted)';
+        }
+      });
+    }
+    function saveCredentials() {
+      var email = (document.getElementById('credEmail').value || '').trim();
+      var password = document.getElementById('credPassword').value || '';
+      if (!email || !password) {
+        document.getElementById('credentialsSaveStatus').textContent = 'Email and password required';
+        document.getElementById('credentialsSaveStatus').style.color = 'var(--danger)';
+        return;
+      }
+      document.getElementById('credentialsSaveStatus').textContent = 'Saving…';
+      fetch('/api/credentials', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ email: email, password: password })
+      })
+        .then(function(r) { return r.json().then(function(data) { return r.ok ? data : Promise.reject(data); }); })
+        .then(function() {
+          document.getElementById('credentialsSaveStatus').textContent = 'Saved (password encrypted)';
+          document.getElementById('credentialsSaveStatus').style.color = 'var(--success)';
+          document.getElementById('credPassword').value = '';
+          loadCredentialsStatus();
+          setTimeout(function() { document.getElementById('credentialsSaveStatus').textContent = ''; }, 3000);
+        })
+        .catch(function(err) {
+          document.getElementById('credentialsSaveStatus').textContent = err.error || 'Save failed';
+          document.getElementById('credentialsSaveStatus').style.color = 'var(--danger)';
+        });
+    }
     function loadSettings() {
       fetch('/api/settings').then(function(r) { return r.json(); }).then(function(s) {
         document.getElementById('settingChooserRetry').value = s.chooser_retry_seconds || '1';
@@ -961,6 +1013,7 @@ INDEX_HTML = """<!DOCTYPE html>
     }
     loadChooserStatus();
     loadDiscoveryStatus();
+    loadCredentialsStatus();
     loadSettings();
     matchActivityHeight();
     window.addEventListener('resize', matchActivityHeight);
@@ -1037,6 +1090,26 @@ def api_chooser_resume():
     set_chooser_paused(False)
     log_activity("Chooser resumed", "User resumed from dashboard")
     return jsonify({"paused": False})
+
+
+@app.route("/api/credentials/status")
+def api_credentials_status():
+    return jsonify(get_credentials_status())
+
+
+@app.route("/api/credentials", methods=["POST"])
+def api_credentials_post():
+    data = request.get_json() or {}
+    email = (data.get("email") or "").strip()
+    password = data.get("password") or ""
+    if not email or not password:
+        return jsonify({"error": "Email and password are required"}), 400
+    try:
+        set_credentials(email, password)
+        log_activity("Credentials updated", "From dashboard")
+        return jsonify({"ok": True})
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
 
 
 @app.route("/api/discovery/status")

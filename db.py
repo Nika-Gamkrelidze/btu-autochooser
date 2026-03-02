@@ -1,5 +1,6 @@
 """
 SQLite DB for courses, groups, and activity log. Used by main.py (activity) and dashboard (CRUD + discovery).
+Gmail credentials stored encrypted in DB; key in data directory.
 """
 import json
 import os
@@ -10,6 +11,11 @@ from datetime import datetime
 DB_PATH = os.environ.get("BTU_DB_PATH", "").strip() or os.path.join(
     os.path.dirname(os.path.abspath(__file__)), "btu.db"
 )
+
+# Key file for credential encryption (same directory as DB)
+def _credentials_key_path():
+    db_dir = os.path.dirname(os.path.abspath(DB_PATH))
+    return os.path.join(db_dir, ".credentials_key")
 
 
 @contextmanager
@@ -78,6 +84,12 @@ def init_db():
                 group_number TEXT NOT NULL,
                 created_at TEXT NOT NULL
             );
+            CREATE TABLE IF NOT EXISTS credentials (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                email TEXT NOT NULL,
+                encrypted_password TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
         """)
     with get_connection() as conn:
         row = conn.execute("SELECT 1 FROM discovery_state WHERE key = ?", ("last_processed_id",)).fetchone()
@@ -98,6 +110,76 @@ def init_db():
                 "INSERT OR IGNORE INTO discovery_state (key, value, updated_at) VALUES (?, ?, ?)",
                 ("discovery_paused", "0", (datetime.utcnow().isoformat() + "Z")),
             )
+
+
+def _get_or_create_encryption_key():
+    """Get Fernet key from file or create and persist. Returns bytes."""
+    from cryptography.fernet import Fernet
+    key_path = _credentials_key_path()
+    if os.path.exists(key_path):
+        with open(key_path, "rb") as f:
+            return f.read()
+    key = Fernet.generate_key()
+    db_dir = os.path.dirname(key_path)
+    os.makedirs(db_dir, exist_ok=True)
+    with open(key_path, "wb") as f:
+        f.write(key)
+    return key
+
+
+def set_credentials(email: str, password: str):
+    """Store Gmail credentials. Password is encrypted before storage."""
+    from cryptography.fernet import Fernet
+    email = (email or "").strip()
+    password = (password or "").strip()
+    if not email or not password:
+        raise ValueError("Email and password are required")
+    key = _get_or_create_encryption_key()
+    f = Fernet(key)
+    encrypted = f.encrypt(password.encode("utf-8")).decode("ascii")
+    now = datetime.utcnow().isoformat() + "Z"
+    with get_connection() as conn:
+        conn.execute(
+            """INSERT INTO credentials (id, email, encrypted_password, updated_at)
+               VALUES (1, ?, ?, ?) ON CONFLICT(id) DO UPDATE SET
+                 email = excluded.email,
+                 encrypted_password = excluded.encrypted_password,
+                 updated_at = excluded.updated_at""",
+            (email, encrypted, now),
+        )
+
+
+def get_credentials():
+    """Return (email, password) or (None, None) if not configured. Password is decrypted."""
+    from cryptography.fernet import Fernet
+    with get_connection() as conn:
+        row = conn.execute(
+            "SELECT email, encrypted_password FROM credentials WHERE id = 1"
+        ).fetchone()
+    if not row or not row["encrypted_password"]:
+        return None, None
+    try:
+        key = _get_or_create_encryption_key()
+        f = Fernet(key)
+        pwd = f.decrypt(row["encrypted_password"].encode("ascii")).decode("utf-8")
+        return (row["email"] or "").strip(), pwd
+    except Exception:
+        return None, None
+
+
+def get_credentials_status():
+    """Return {configured: bool, email_preview: str} for dashboard display. Never returns actual password."""
+    with get_connection() as conn:
+        row = conn.execute("SELECT email FROM credentials WHERE id = 1").fetchone()
+    if not row or not row["email"]:
+        return {"configured": False, "email_preview": ""}
+    email = (row["email"] or "").strip()
+    if "@" in email:
+        local, domain = email.split("@", 1)
+        preview = local[:3] + "***@" + domain if len(local) > 3 else "***@" + domain
+    else:
+        preview = "***"
+    return {"configured": True, "email_preview": preview}
 
 
 _SETTINGS_PREFIX = "setting_"

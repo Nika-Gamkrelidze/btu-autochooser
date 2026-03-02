@@ -5,8 +5,6 @@ services:
     ports:
       - "5001:5001"
     environment:
-      - GMAIL_USER=${GMAIL_USER}
-      - GMAIL_PASSWORD=${GMAIL_PASSWORD}
       - HEADLESS=1
       - SINGLE_TAB=1
       - PORT=5001
