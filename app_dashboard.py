@@ -15,6 +15,9 @@ try:
 except ImportError:
     pass
 
+from datetime import datetime
+from io import BytesIO
+
 from flask import Flask, Response, jsonify, render_template_string, request
 
 from db import (
@@ -38,6 +41,7 @@ from db import (
     prune_old_notifications,
     get_credentials_status,
     set_credentials,
+    get_groups_with_course_info,
 )
 
 app = Flask(__name__)
@@ -45,6 +49,107 @@ _discovery_process = None  # Popen when background sync is running
 
 # Project root (where discovery.py and main.py live)
 PROJECT_ROOT = os.path.dirname(os.path.abspath(__file__))
+
+
+def build_excel_export():
+    """Build Excel workbook with courses, groups, activity log, notifications, chooser targets."""
+    from openpyxl import Workbook
+    from openpyxl.styles import Font
+    from openpyxl.utils import get_column_letter
+
+    wb = Workbook()
+    bold = Font(bold=True)
+
+    # Sheet 1: Courses
+    ws_courses = wb.active
+    ws_courses.title = "Courses"
+    ws_courses.append(["ID", "URL", "Name", "Code", "Semester", "Discovered", "Updated", "Groups count"])
+    for c in ws_courses[1]:
+        c.font = bold
+    courses = get_courses(search=None, limit=10000)
+    for c in courses:
+        ws_courses.append([
+            c.get("id"),
+            c.get("url", ""),
+            c.get("name", ""),
+            c.get("course_code", ""),
+            c.get("semester_text", ""),
+            c.get("discovered_at", ""),
+            c.get("updated_at", ""),
+            c.get("groups_count", 0),
+        ])
+
+    # Sheet 2: Groups
+    ws_groups = wb.create_sheet("Groups")
+    ws_groups.append(["Course ID", "Course URL", "Course Name", "Code", "Group", "Lecturer", "Capacity", "Schedule"])
+    for c in ws_groups[1]:
+        c.font = bold
+    for g in get_groups_with_course_info():
+        ws_groups.append([
+            g.get("course_id"),
+            g.get("course_url", ""),
+            g.get("course_name", ""),
+            g.get("course_code", ""),
+            g.get("group_number", ""),
+            g.get("lecturer_name", ""),
+            g.get("capacity"),
+            g.get("schedule", ""),
+        ])
+
+    # Sheet 3: Activity log
+    ws_activity = wb.create_sheet("Activity log")
+    ws_activity.append(["ID", "Time", "Message", "Detail"])
+    for c in ws_activity[1]:
+        c.font = bold
+    for a in get_activities(limit=5000):
+        ws_activity.append([
+            a.get("id"),
+            a.get("created_at", ""),
+            a.get("message", ""),
+            a.get("detail", ""),
+        ])
+
+    # Sheet 4: Notifications (course updates, new, chosen)
+    ws_notif = wb.create_sheet("Notifications")
+    ws_notif.append(["ID", "Time", "Type", "Course", "URL", "Message", "Before", "After"])
+    for c in ws_notif[1]:
+        c.font = bold
+    for n in get_notifications(since_id=0, limit=5000):
+        ws_notif.append([
+            n.get("id"),
+            n.get("created_at", ""),
+            n.get("change_type", ""),
+            n.get("course_name", ""),
+            n.get("course_url", ""),
+            n.get("message", ""),
+            (n.get("before_json") or "")[:500] if n.get("before_json") else "",
+            (n.get("after_json") or "")[:500] if n.get("after_json") else "",
+        ])
+
+    # Sheet 5: Chooser targets
+    ws_targets = wb.create_sheet("Chooser targets")
+    ws_targets.append(["ID", "Course URL", "Group", "Course Name", "Lecturer", "Created"])
+    for c in ws_targets[1]:
+        c.font = bold
+    for t in get_chooser_targets_enriched():
+        ws_targets.append([
+            t.get("id"),
+            t.get("course_url", ""),
+            t.get("group_number", ""),
+            t.get("course_name", ""),
+            t.get("lecturer_name", ""),
+            t.get("created_at", ""),
+        ])
+
+    # Auto-adjust column widths
+    for ws in wb.worksheets:
+        for col in range(1, ws.max_column + 1):
+            ws.column_dimensions[get_column_letter(col)].width = min(50, max(12, len(str(ws.cell(1, col).value or "")) + 2))
+
+    buf = BytesIO()
+    wb.save(buf)
+    buf.seek(0)
+    return buf
 
 
 def start_background_sync():
@@ -381,9 +486,14 @@ INDEX_HTML = """<!DOCTYPE html>
 </head>
 <body>
   <div class="app">
-    <header class="header">
-      <h1>BTU Auto-chooser</h1>
-      <p>Control the chooser, manage targets, and browse discovered courses.</p>
+    <header class="header" style="display: flex; justify-content: space-between; align-items: flex-start; flex-wrap: wrap; gap: 16px;">
+      <div>
+        <h1>BTU Auto-chooser</h1>
+        <p>Control the chooser, manage targets, and browse discovered courses.</p>
+      </div>
+      <a href="/api/export/excel" class="btn btn-secondary" download style="flex-shrink: 0; text-decoration: none;">
+        Export to Excel
+      </a>
     </header>
 
     <div class="grid-2">
@@ -1034,6 +1144,21 @@ def index():
 @app.route("/favicon.ico")
 def favicon():
     return "", 204
+
+
+@app.route("/api/export/excel")
+def api_export_excel():
+    """Export courses, groups, activity log, notifications, and chooser targets to Excel."""
+    try:
+        buf = build_excel_export()
+        filename = f"btu-autochooser-export-{datetime.utcnow().strftime('%Y%m%d-%H%M')}.xlsx"
+        return Response(
+            buf.read(),
+            mimetype="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            headers={"Content-Disposition": f"attachment; filename={filename}"},
+        )
+    except Exception as e:
+        return jsonify({"error": str(e)}), 500
 
 
 @app.route("/api/activities")

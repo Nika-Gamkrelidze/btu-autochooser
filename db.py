@@ -621,3 +621,32 @@ def add_chooser_target(course_url: str, group_number: str):
 def delete_chooser_target(target_id: int):
     with get_connection() as conn:
         conn.execute("DELETE FROM chooser_targets WHERE id = ?", (target_id,))
+
+
+def get_groups_with_course_info(limit: int = 50000):
+    """Get all groups with course info for export. Returns list of dicts."""
+    with get_connection() as conn:
+        rows = conn.execute(
+            """SELECT c.id as course_id, c.url as course_url, c.name as course_name, c.semester_text, c.course_code,
+                      g.group_number, g.lecturer_name, g.capacity, g.extra
+               FROM courses c
+               JOIN groups g ON g.course_id = c.id
+               ORDER BY c.name, g.group_number
+               LIMIT ?""",
+            (limit,),
+        ).fetchall()
+        out = []
+        for r in rows:
+            d = dict(r)
+            schedule_str = ""
+            if d.get("extra"):
+                try:
+                    ex = json.loads(d["extra"]) if isinstance(d["extra"], str) else d["extra"]
+                    sched = ex.get("schedule") if isinstance(ex, dict) else []
+                    if sched:
+                        schedule_str = json.dumps(sched, ensure_ascii=False)
+                except (TypeError, ValueError):
+                    pass
+            d["schedule"] = schedule_str
+            out.append(d)
+        return out
