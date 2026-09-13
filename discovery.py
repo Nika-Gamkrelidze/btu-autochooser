@@ -33,7 +33,7 @@ from db import (
     is_discovery_reset_requested,
     consume_discovery_reset_request,
 )
-from main import create_driver, wait_for_google_login, START_URL
+from main import create_driver, wait_for_google_login, groups_tab_url, START_URL
 from selenium.webdriver.support.ui import WebDriverWait
 
 BASE_COURSE_URL = "https://classroom.btu.edu.ge/ge/student/me/course/index"
@@ -141,6 +141,12 @@ def run_discovery_once(driver, wait, start_id: int, end_id: int, own_driver: boo
                 driver.get(url)
                 time.sleep(0.35)
             page_source = driver.page_source
+            # Groups are on a separate tab now; the stored course URL stays course/index/<id>
+            tab_url = groups_tab_url(page_source, url) if own_driver and 'id="groups"' not in page_source else None
+            if tab_url:
+                driver.get(tab_url)
+                time.sleep(0.35)
+                page_source = driver.page_source
         except Exception as e:
             log_activity("Discovery error", f"{url}: {e}")
             set_last_processed_id(cid)

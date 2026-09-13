@@ -10,6 +10,7 @@ import subprocess
 import threading
 import time
 from random import random
+from urllib.parse import urljoin
 
 try:
     from dotenv import load_dotenv
@@ -328,6 +329,28 @@ def _group_row_matches(group_number, link_text):
     return bool(re.search(pattern, link_text))
 
 
+def groups_tab_url(page_source, base_url=START_URL):
+    """Return the course's groups tab URL (course/groups/<id>/<n>) if the page links to it.
+    BTU moved the groups table off course/index/<id> onto this separate tab."""
+    m = re.search(r'href="([^"]*/course/groups/[^"]+)"', page_source or "")
+    return urljoin(base_url, m.group(1)) if m else None
+
+
+def open_groups_tab(driver):
+    """Navigate to the groups tab when the current course page has no groups table. Returns True if it navigated."""
+    try:
+        page_source = driver.page_source
+        if 'id="groups"' in page_source:
+            return False
+        tab_url = groups_tab_url(page_source, driver.current_url)
+        if not tab_url:
+            return False
+        driver.get(tab_url)
+        return True
+    except Exception:
+        return False
+
+
 # Result of trying to choose a group on the current page
 ALREADY_CHOSEN = "already_chosen"
 CLICKED = "clicked"
@@ -369,11 +392,12 @@ def try_choose_group_on_page(driver, wait, group_number):
                 return ALREADY_CHOSEN
         except Exception:
             pass
-        # Only click the *clickable* "არჩევა" (btn-primary)
+        # Only click the *clickable* "არჩევა" (btn-primary). Never a data-type="delete" button: it shares the
+        # chooseGroup class, and the Enter presses below would confirm unregistering from the course.
         try:
             choose_btn = target_row.find_element(
                 By.CSS_SELECTOR,
-                "a.chooseGroup.btn-primary:not([disabled])"
+                "a.chooseGroup.btn-primary:not([disabled]):not([data-type='delete'])"
             )
         except Exception:
             return NOT_CLICKABLE
@@ -400,6 +424,7 @@ def open_course_tabs(driver, wait, course_group_list):
             driver.execute_script("window.open('');")
             driver.switch_to.window(driver.window_handles[-1])
             driver.get(url)
+        open_groups_tab(driver)
         try:
             wait.until(EC.presence_of_element_located((By.CSS_SELECTOR, "a.group_title")))
         except Exception:
@@ -491,6 +516,7 @@ def main():
                         continue
                     try:
                         driver.get(url)
+                        open_groups_tab(driver)
                         try:
                             wait.until(EC.presence_of_element_located((By.CSS_SELECTOR, "a.group_title")))
                         except Exception:
