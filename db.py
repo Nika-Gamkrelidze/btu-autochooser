@@ -348,6 +348,37 @@ def set_discovery_paused(paused: bool):
         )
 
 
+def request_discovery_reset() -> int:
+    """Ask discovery to restart from the start ID. Rewinds last_processed_id now (applies even if discovery
+    is paused or not running) and sets a flag so a running loop rewinds too instead of overwriting it."""
+    start_id = get_discovery_start_id()
+    now = datetime.utcnow().isoformat() + "Z"
+    with get_connection() as conn:
+        for key, value in (("discovery_reset_requested", "1"), ("last_processed_id", str(start_id - 1))):
+            conn.execute(
+                "INSERT INTO discovery_state (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+                (key, value, now),
+            )
+    return start_id
+
+
+def is_discovery_reset_requested() -> bool:
+    with get_connection() as conn:
+        row = conn.execute("SELECT value FROM discovery_state WHERE key = ?", ("discovery_reset_requested",)).fetchone()
+        return bool(row) and (row["value"] or "").strip() == "1"
+
+
+def consume_discovery_reset_request() -> bool:
+    """Atomically clear the reset flag. Returns True if a reset was pending."""
+    now = datetime.utcnow().isoformat() + "Z"
+    with get_connection() as conn:
+        cur = conn.execute(
+            "UPDATE discovery_state SET value = '0', updated_at = ? WHERE key = ? AND value = '1'",
+            (now, "discovery_reset_requested"),
+        )
+        return cur.rowcount > 0
+
+
 def get_course_groups_snapshot(course_id: int) -> list:
     """Return list of dicts {group_number, lecturer_name, capacity, schedule?} for comparison."""
     with get_connection() as conn:
@@ -513,6 +544,14 @@ def upsert_group(course_id: int, group_number: str, lecturer_name: str = None, c
 def delete_groups_for_course(course_id: int):
     with get_connection() as conn:
         conn.execute("DELETE FROM groups WHERE course_id = ?", (course_id,))
+
+
+def delete_all_courses() -> int:
+    """Erase all discovered courses and their groups in one transaction. Notifications and chooser targets are kept.
+    Groups are deleted explicitly: foreign keys aren't enabled, so ON DELETE CASCADE doesn't fire."""
+    with get_connection() as conn:
+        conn.execute("DELETE FROM groups")
+        return conn.execute("DELETE FROM courses").rowcount
 
 
 def get_courses(search: str = None, limit: int = 500):

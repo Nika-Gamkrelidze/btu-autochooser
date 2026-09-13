@@ -25,12 +25,17 @@ from db import (
     get_activities,
     get_courses,
     get_course_with_groups,
+    delete_all_courses,
     get_notifications,
     log_activity,
     get_chooser_paused,
     set_chooser_paused,
     get_discovery_paused,
     set_discovery_paused,
+    get_discovery_start_id,
+    get_discovery_end_id,
+    get_last_processed_id,
+    request_discovery_reset,
     get_chooser_targets,
     get_chooser_targets_enriched,
     add_chooser_target,
@@ -290,6 +295,12 @@ INDEX_HTML = """<!DOCTYPE html>
       border: 1px solid var(--border);
     }
     .btn-secondary:hover { background: #25303d; color: var(--text); }
+    .btn-danger {
+      background: var(--danger-soft);
+      color: var(--danger);
+      border: 1px solid rgba(248, 113, 113, 0.35);
+    }
+    .btn-danger:hover { background: rgba(248, 113, 113, 0.2); color: #fca5a5; }
     .filter-row th { padding: 8px 14px; vertical-align: middle; }
     .filter-check { display: block; font-size: 0.75rem; color: var(--text-muted); cursor: pointer; margin-top: 6px; }
     .filter-check input { margin-right: 8px; vertical-align: middle; accent-color: var(--accent); }
@@ -524,6 +535,7 @@ INDEX_HTML = """<!DOCTYPE html>
           <div class="chooser-controls">
             <button type="button" class="btn btn-primary" id="discoveryPauseBtn" onclick="discoveryPause()">Pause discovery</button>
             <button type="button" class="btn btn-secondary" id="discoveryResumeBtn" onclick="discoveryResume()" style="display:none;">Resume discovery</button>
+            <button type="button" class="btn btn-secondary" id="discoveryResetBtn" onclick="discoveryReset()">Reset index</button>
             <span id="discoveryStatus" class="sync-status"></span>
           </div>
         </div>
@@ -609,7 +621,13 @@ INDEX_HTML = """<!DOCTYPE html>
     </div>
 
     <div class="panel">
-      <h2>Courses</h2>
+      <div style="display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap;">
+        <h2>Courses</h2>
+        <div style="display: flex; align-items: center; gap: 12px;">
+          <span id="coursesEraseStatus" class="sync-status" style="margin-top: 0;"></span>
+          <button type="button" class="btn btn-danger" id="eraseCoursesBtn" onclick="eraseCourses()">Erase all courses</button>
+        </div>
+      </div>
       <div id="coursesContainer" style="margin-top: 8px;">
       <table class="courses-table" id="coursesTable">
         <thead>
@@ -667,6 +685,19 @@ INDEX_HTML = """<!DOCTYPE html>
         coursesPage = 1;
         renderCourses();
       }).catch(() => { allCourses = []; document.getElementById('coursesBody').innerHTML = '<tr><td colspan="6">Error loading courses.</td></tr>'; document.getElementById('coursesPagination').style.display = 'none'; });
+    }
+    function eraseCourses() {
+      if (!confirm('Erase all discovered courses and their groups? This cannot be undone.\\n\\nNotifications and auto-choose targets are kept. Discovery re-adds courses as it scans; use Reset index to rescan from the start.')) return;
+      var status = document.getElementById('coursesEraseStatus');
+      status.textContent = 'Erasing…';
+      fetch('/api/courses', { method: 'DELETE' })
+        .then(function(r) { return r.json().then(function(data) { return r.ok ? data : Promise.reject(data); }); })
+        .then(function(data) {
+          status.textContent = 'Erased ' + data.deleted + ' course(s).';
+          loadCourses();
+          setTimeout(function() { status.textContent = ''; }, 4000);
+        })
+        .catch(function(err) { status.textContent = (err && err.error) || 'Erase failed'; });
     }
     function applyColumnFilters() {
       const fIndex = (document.getElementById('filterIndex').value || '').toLowerCase();
@@ -1037,12 +1068,22 @@ INDEX_HTML = """<!DOCTYPE html>
     function discoveryResume() {
       fetch('/api/discovery/resume', { method: 'POST' }).then(function(r) { return r.json(); }).then(function() { loadDiscoveryStatus(); });
     }
+    function discoveryReset() {
+      if (!confirm('Reset discovery index? Scanning restarts from the start ID. Discovered courses are kept.')) return;
+      fetch('/api/discovery/reset', { method: 'POST' }).then(function(r) { return r.json(); }).then(function() { loadDiscoveryStatus(); });
+    }
     function loadDiscoveryStatus() {
       fetch('/api/discovery/status').then(function(r) { return r.json(); }).then(function(s) {
         var paused = s.paused;
         document.getElementById('discoveryPauseBtn').style.display = paused ? 'none' : 'inline-block';
         document.getElementById('discoveryResumeBtn').style.display = paused ? 'inline-block' : 'none';
-        document.getElementById('discoveryStatus').textContent = paused ? 'Discovery is paused.' : 'Discovery is running.';
+        var text = paused ? 'Discovery is paused.' : 'Discovery is running.';
+        if (s.last_processed_id >= s.start_id) {
+          text += ' Last scanned ID ' + s.last_processed_id + ' (range ' + s.start_id + '–' + s.end_id + ').';
+        } else {
+          text += ' Starts from ID ' + s.start_id + ' (range ' + s.start_id + '–' + s.end_id + ').';
+        }
+        document.getElementById('discoveryStatus').textContent = text;
       });
     }
     function loadCredentialsStatus() {
@@ -1174,6 +1215,13 @@ def api_courses():
     return jsonify(courses)
 
 
+@app.route("/api/courses", methods=["DELETE"])
+def api_courses_erase():
+    deleted = delete_all_courses()
+    log_activity("Courses erased", f"User erased {deleted} discovered course(s) from dashboard")
+    return jsonify({"ok": True, "deleted": deleted})
+
+
 @app.route("/api/courses/<int:course_id>")
 def api_course_detail(course_id):
     c = get_course_with_groups(course_id)
@@ -1239,7 +1287,12 @@ def api_credentials_post():
 
 @app.route("/api/discovery/status")
 def api_discovery_status():
-    return jsonify({"paused": get_discovery_paused()})
+    return jsonify({
+        "paused": get_discovery_paused(),
+        "last_processed_id": get_last_processed_id(0),
+        "start_id": get_discovery_start_id(),
+        "end_id": get_discovery_end_id(),
+    })
 
 
 @app.route("/api/discovery/pause", methods=["POST"])
@@ -1254,6 +1307,13 @@ def api_discovery_resume():
     set_discovery_paused(False)
     log_activity("Discovery resumed", "User resumed from dashboard")
     return jsonify({"paused": False})
+
+
+@app.route("/api/discovery/reset", methods=["POST"])
+def api_discovery_reset():
+    start_id = request_discovery_reset()
+    log_activity("Discovery reset", f"User reset discovery index; scanning restarts from ID {start_id}")
+    return jsonify({"ok": True, "start_id": start_id})
 
 
 @app.route("/api/settings")

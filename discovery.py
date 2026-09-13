@@ -30,6 +30,8 @@ from db import (
     get_discovery_paused,
     get_discovery_start_id,
     get_discovery_end_id,
+    is_discovery_reset_requested,
+    consume_discovery_reset_request,
 )
 from main import create_driver, wait_for_google_login, START_URL
 from selenium.webdriver.support.ui import WebDriverWait
@@ -130,6 +132,9 @@ def run_discovery_once(driver, wait, start_id: int, end_id: int, own_driver: boo
     for idx, cid in enumerate(range(start_id, end_id + 1)):
         if idx > 0 and idx % DISCOVERY_PAUSE_CHECK_INTERVAL == 0 and get_discovery_paused():
             return found
+        # Reset from dashboard: stop the lap so the caller rewinds, instead of overwriting last_processed_id
+        if is_discovery_reset_requested():
+            return found
         url = f"{BASE_COURSE_URL}/{cid}"
         try:
             if own_driver:
@@ -202,6 +207,9 @@ def run_discovery_loop():
             discovery_start = get_discovery_start_id()
             discovery_end = get_discovery_end_id()
             lap += 1
+            if consume_discovery_reset_request():
+                set_last_processed_id(discovery_start - 1)
+                log_activity("Discovery reset", f"Restarting from ID {discovery_start}")
             last = get_last_processed_id(0)
             next_id = last + 1
             if next_id > discovery_end:
@@ -226,6 +234,8 @@ def run_discovery(driver=None, wait=None, start_id: int = None, end_id: int = No
     init_db()
     discovery_start = get_discovery_start_id()
     discovery_end = get_discovery_end_id()
+    if consume_discovery_reset_request():
+        set_last_processed_id(discovery_start - 1)
     start_id = start_id if start_id is not None else get_last_processed_id(0) + 1
     if start_id > discovery_end:
         set_last_processed_id(discovery_start - 1)
