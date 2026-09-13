@@ -50,7 +50,10 @@ from db import (
     get_credentials_status,
     set_credentials,
     get_groups_with_course_info,
+    get_groups_with_schedule,
+    GEORGIAN_DAYS,
 )
+from schedule_finder import find_courses, parse_availability
 
 app = Flask(__name__)
 _discovery_process = None  # Popen when background sync is running
@@ -184,20 +187,22 @@ INDEX_HTML = """<!DOCTYPE html>
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="dark">
   <title>BTU Auto-chooser Dashboard</title>
   <link rel="preconnect" href="https://fonts.googleapis.com">
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
   <link href="https://fonts.googleapis.com/css2?family=Plus+Jakarta+Sans:wght@400;500;600;700&display=swap" rel="stylesheet">
   <style>
     :root {
+      color-scheme: dark;
       --bg: #0f1419;
       --bg-card: #161d26;
       --bg-elevated: #1c252f;
       --border: #2a3544;
       --border-focus: #3b82f6;
       --text: #f1f5f9;
-      --text-muted: #94a3b8;
-      --text-dim: #64748b;
+      --text-muted: #a3b1c6;
+      --text-dim: #8b9bb0;
       --accent: #38bdf8;
       --accent-hover: #7dd3fc;
       --success: #34d399;
@@ -210,6 +215,10 @@ INDEX_HTML = """<!DOCTYPE html>
       --shadow: 0 4px 20px rgba(0,0,0,0.25);
     }
     * { box-sizing: border-box; }
+    a { color: var(--accent); text-decoration: none; }
+    a:hover { color: var(--accent-hover); text-decoration: underline; }
+    select, option { background: var(--bg-card); color: var(--text); }
+    .panel-desc, .groups-list .schedule, .target-card-schedule, .activity-detail, .notif-diff, .settings-note { color: var(--text-muted); }
     body {
       font-family: 'Plus Jakarta Sans', system-ui, sans-serif;
       margin: 0;
@@ -443,14 +452,18 @@ INDEX_HTML = """<!DOCTYPE html>
       font-size: 0.9rem;
     }
     .searchable-input:focus { outline: none; border-color: var(--border-focus); }
+    .targets-add .searchable-input { width: 420px; max-width: 100%; }
+    #targetGroupSearch { width: 360px !important; }
     .searchable-results {
       position: absolute;
       left: 0;
       top: 100%;
       z-index: 100;
-      max-height: 240px;
+      max-height: 340px;
       overflow-y: auto;
+      width: max-content;
       min-width: 100%;
+      max-width: min(560px, 88vw);
       background: var(--bg-card);
       border: 1px solid var(--border);
       border-radius: var(--radius-sm);
@@ -458,6 +471,40 @@ INDEX_HTML = """<!DOCTYPE html>
       box-shadow: var(--shadow);
       display: none;
     }
+    .searchable-results li.active { background: var(--bg-elevated); }
+    /* Schedule finder */
+    .finder-days { display: flex; flex-wrap: wrap; gap: 8px; margin: 4px 0 14px 0; }
+    .finder-day { border: 1px solid var(--border); border-radius: var(--radius-sm); padding: 8px 10px; min-width: 132px; background: var(--bg); }
+    .finder-day.on { border-color: var(--accent); background: var(--bg-elevated); }
+    .finder-day label { display: flex; align-items: center; gap: 8px; font-size: 0.9rem; color: var(--text); cursor: pointer; }
+    .finder-day label input { accent-color: var(--accent); width: 16px; height: 16px; }
+    .finder-times { display: none; gap: 6px; margin-top: 8px; align-items: center; }
+    .finder-day.on .finder-times { display: flex; }
+    .finder-times input { width: 68px; padding: 6px 8px; border-radius: 6px; border: 1px solid var(--border); background: var(--bg-card); color: var(--text); font-size: 0.85rem; font-family: inherit; }
+    .finder-times span { color: var(--text-dim); font-size: 0.85rem; }
+    .finder-controls { display: flex; flex-wrap: wrap; gap: 14px; align-items: center; margin-bottom: 14px; }
+    .finder-controls label { font-size: 0.875rem; color: var(--text-muted); display: inline-flex; align-items: center; gap: 6px; }
+    .finder-controls input[type="text"] { padding: 9px 12px; border-radius: var(--radius-sm); border: 1px solid var(--border); background: var(--bg); color: var(--text); font-family: inherit; font-size: 0.9rem; min-width: 220px; }
+    .finder-controls select { padding: 8px 10px; border-radius: var(--radius-sm); border: 1px solid var(--border); font-family: inherit; font-size: 0.875rem; }
+    .finder-summary { font-size: 0.875rem; color: var(--text-muted); margin: 10px 0; }
+    .finder-results { display: flex; flex-direction: column; gap: 12px; max-height: 620px; overflow-y: auto; }
+    .fc { border: 1px solid var(--border); border-radius: var(--radius-sm); background: var(--bg); overflow: hidden; flex-shrink: 0; }
+    .fc-head { padding: 12px 14px; background: var(--bg-elevated); }
+    .fc-code { color: var(--accent); font-weight: 700; font-variant-numeric: tabular-nums; }
+    .fc-name { color: var(--text); font-weight: 500; }
+    .fc-sub { color: var(--text-muted); font-size: 0.8rem; margin-top: 2px; }
+    .fg { display: flex; align-items: flex-start; justify-content: space-between; gap: 12px; padding: 11px 14px; border-top: 1px solid var(--border); }
+    .fg-main { min-width: 0; }
+    .fg-title { color: var(--text); font-size: 0.9rem; }
+    .fg-title b { color: var(--accent); }
+    .fg-sched { color: var(--text-muted); font-size: 0.85rem; margin-top: 4px; display: flex; flex-wrap: wrap; gap: 4px 10px; }
+    .fg-sched .miss { color: var(--warn); }
+    .fg-cap { display: inline-block; margin-left: 6px; padding: 1px 8px; border-radius: 999px; background: var(--bg-elevated); color: var(--text-muted); font-size: 0.75rem; }
+    .fg-clash { color: var(--danger); font-size: 0.8rem; margin-top: 4px; }
+    .fg-actions { flex-shrink: 0; }
+    .fg-badge { display: inline-block; padding: 5px 10px; border-radius: var(--radius-sm); font-size: 0.8rem; font-weight: 600; }
+    .fg-badge.full { background: var(--success-soft); color: var(--success); }
+    .fg-queued { color: var(--success); font-size: 0.8rem; font-weight: 600; }
     .searchable-results.visible { display: block; }
     .searchable-results li { padding: 12px 14px; cursor: pointer; border-bottom: 1px solid var(--border); font-size: 0.9rem; list-style: none; transition: background 0.15s; }
     .searchable-results li:hover { background: var(--bg-elevated); }
@@ -622,6 +669,34 @@ INDEX_HTML = """<!DOCTYPE html>
         <p class="panel-desc">Successfully selected (არჩევა).</p>
         <div id="notificationsChosen" class="notif-panel"></div>
       </div>
+    </div>
+
+    <div class="panel">
+      <h2>Find courses by your schedule</h2>
+      <p class="panel-desc">Pick the days you're free (and, optionally, an hour range per day), then add the groups that fit straight to auto-choose. Leave a day's times empty to allow the whole day.</p>
+      <div class="finder-days" id="finderDays"></div>
+      <div class="finder-controls">
+        <label>Fit
+          <select id="finderMode">
+            <option value="all">Every class fits</option>
+            <option value="any">Any class fits</option>
+          </select>
+        </label>
+        <label>Sort
+          <select id="finderSort">
+            <option value="best">Best fit</option>
+            <option value="earliest">Earliest start</option>
+            <option value="fewest_days">Fewest days</option>
+            <option value="capacity">Most seats</option>
+            <option value="name">Name</option>
+          </select>
+        </label>
+        <input type="text" id="finderQuery" placeholder="Filter by course, code or lecturer…">
+        <label><input type="checkbox" id="finderHideConflicts"> Hide clashes with my targets</label>
+        <button type="button" class="btn btn-primary" onclick="runFinder()">Find courses</button>
+      </div>
+      <div id="finderSummary" class="finder-summary"></div>
+      <div id="finderResults" class="finder-results"></div>
     </div>
 
     <div class="panel">
@@ -1047,6 +1122,107 @@ INDEX_HTML = """<!DOCTYPE html>
         document.getElementById('targetGroupResults').classList.remove('visible');
       }
     });
+    // ---- Schedule finder ----
+    var FINDER_DAYS = ['Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+    function buildFinderDays() {
+      var wrap = document.getElementById('finderDays');
+      if (!wrap) return;
+      wrap.innerHTML = FINDER_DAYS.map(function(name, i) {
+        return '<div class="finder-day" id="fday-' + i + '">' +
+          '<label><input type="checkbox" data-day="' + i + '" onchange="onFinderDayToggle(' + i + ')"> ' + name + '</label>' +
+          '<div class="finder-times"><input type="time" id="ffrom-' + i + '"><span>–</span><input type="time" id="fto-' + i + '"></div>' +
+        '</div>';
+      }).join('');
+    }
+    function onFinderDayToggle(i) {
+      var cb = document.querySelector('#fday-' + i + ' input[type="checkbox"]');
+      document.getElementById('fday-' + i).classList.toggle('on', cb.checked);
+    }
+    function collectAvailability() {
+      var av = {};
+      FINDER_DAYS.forEach(function(_, i) {
+        var cb = document.querySelector('#fday-' + i + ' input[type="checkbox"]');
+        if (!cb || !cb.checked) return;
+        var from = document.getElementById('ffrom-' + i).value;
+        var to = document.getElementById('fto-' + i).value;
+        av[i] = (from && to) ? [[from, to]] : [];
+      });
+      return av;
+    }
+    function minToHHMM(m) {
+      if (m == null) return '';
+      var h = Math.floor(m / 60), mm = m % 60;
+      return (h < 10 ? '0' : '') + h + ':' + (mm < 10 ? '0' : '') + mm;
+    }
+    function formatFinderSchedule(sessions) {
+      var byDay = {};
+      (sessions || []).forEach(function(s) {
+        if (s.day_index == null) return;
+        (byDay[s.day_index] = byDay[s.day_index] || []).push(s);
+      });
+      var parts = [];
+      Object.keys(byDay).map(Number).sort(function(a, b) { return a - b; }).forEach(function(d) {
+        var ss = byDay[d].slice().sort(function(a, b) { return (a.start_min || 0) - (b.start_min || 0); });
+        var merged = [];
+        ss.forEach(function(s) {
+          var last = merged[merged.length - 1];
+          if (last && last.room === s.room && last.end_min === s.start_min && last.fits === s.fits) { last.end_min = s.end_min; }
+          else { merged.push({ start_min: s.start_min, end_min: s.end_min, room: s.room, fits: s.fits }); }
+        });
+        merged.forEach(function(s) {
+          var txt = FINDER_DAYS[d] + ' ' + minToHHMM(s.start_min) + '–' + minToHHMM(s.end_min) + (s.room ? ' ' + s.room : '');
+          parts.push('<span class="' + (s.fits === false ? 'miss' : '') + '">' + escapeHtml(txt) + '</span>');
+        });
+      });
+      return parts.join('');
+    }
+    function runFinder() {
+      var payload = {
+        availability: collectAvailability(),
+        mode: document.getElementById('finderMode').value,
+        sort: document.getElementById('finderSort').value,
+        query: document.getElementById('finderQuery').value.trim(),
+        hide_conflicts: document.getElementById('finderHideConflicts').checked
+      };
+      document.getElementById('finderSummary').textContent = 'Searching…';
+      fetch('/api/schedule/find', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) })
+        .then(function(r) { return r.json().then(function(d) { return r.ok ? d : Promise.reject(d); }); })
+        .then(renderFinder)
+        .catch(function(err) { document.getElementById('finderSummary').textContent = (err && err.error) || 'Search failed'; document.getElementById('finderResults').innerHTML = ''; });
+    }
+    function renderFinder(res) {
+      var days = Object.keys(collectAvailability()).length;
+      document.getElementById('finderSummary').textContent =
+        res.course_count + ' course(s), ' + res.group_count + ' group(s) fit' + (days ? ' your ' + days + ' selected day(s)' : ' (no day filter)') + '.';
+      document.getElementById('finderResults').innerHTML = (res.courses || []).map(function(c) {
+        var groups = c.groups.map(function(g) {
+          var title = '<span class="fg-title"><b>' + escapeHtml(g.group_number) + '</b>' + (g.lecturer_name ? ' ' + escapeHtml(g.lecturer_name) : '') +
+            (g.capacity != null ? '<span class="fg-cap">' + g.capacity + ' seats</span>' : '') + '</span>';
+          var sched = '<div class="fg-sched">' + formatFinderSchedule(g.sessions) + '</div>';
+          var clash = (g.conflicts && g.conflicts.length) ? '<div class="fg-clash">Clashes with ' + escapeHtml(g.conflicts.join(', ')) + '</div>' : '';
+          var action = g.queued ? '<span class="fg-queued">Queued ✓</span>'
+            : '<button type="button" class="btn btn-primary btn-pag fg-add" data-url="' + encodeURIComponent(c.course_url) + '" data-group="' + encodeURIComponent(g.group_number) + '">Add</button>';
+          var badge = g.full_fit ? '<span class="fg-badge full">fits</span> ' : '';
+          return '<div class="fg"><div class="fg-main">' + title + sched + clash + '</div><div class="fg-actions">' + badge + action + '</div></div>';
+        }).join('');
+        return '<div class="fc"><div class="fc-head"><span class="fc-code">' + escapeHtml(c.course_code || '') + '</span> <span class="fc-name">' +
+          escapeHtml(c.course_name || '') + '</span><div class="fc-sub">' + c.fitting_groups + ' of ' + c.total_groups + ' groups fit' +
+          (c.semester_text ? ' · ' + escapeHtml(c.semester_text) : '') + '</div></div>' + groups + '</div>';
+      }).join('') || '<div class="finder-summary">No courses match. Try fewer days, wider hours, or "Any class fits".</div>';
+    }
+    function addFinderTarget(url, group) {
+      fetch('/api/targets', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ course_url: url, group_number: group }) })
+        .then(function(r) { return r.json(); })
+        .then(function() { loadTargets(); runFinder(); })
+        .catch(function() {});
+    }
+    buildFinderDays();
+    document.getElementById('finderQuery').addEventListener('keydown', function(e) { if (e.key === 'Enter') runFinder(); });
+    document.getElementById('finderResults').addEventListener('click', function(e) {
+      var b = e.target.closest('.fg-add');
+      if (b) addFinderTarget(decodeURIComponent(b.dataset.url), decodeURIComponent(b.dataset.group));
+    });
+
     loadActivities();
     loadCourses();
     loadNotificationsUpdated();
@@ -1280,6 +1456,29 @@ def api_export_excel():
 def api_activities():
     limit = request.args.get("limit", 100, type=int)
     return jsonify(get_activities(limit=limit))
+
+
+@app.route("/api/schedule/find", methods=["POST"])
+def api_schedule_find():
+    """Match discovered groups against the user's free days/hours. Body: availability (day-index -> [[from,to]]),
+    mode (all/any), query, sort, hide_conflicts."""
+    data = request.get_json() or {}
+    try:
+        availability = parse_availability(data.get("availability"))
+        result = find_courses(
+            get_groups_with_schedule(),
+            availability=availability,
+            mode=data.get("mode", "all"),
+            query=data.get("query", ""),
+            sort=data.get("sort", "best"),
+            targets=get_chooser_targets(),
+            hide_conflicts=bool(data.get("hide_conflicts")),
+        )
+    except ValueError as e:
+        return jsonify({"error": str(e)}), 400
+    result["courses"] = result["courses"][:200]
+    result["days"] = GEORGIAN_DAYS
+    return jsonify(result)
 
 
 @app.route("/api/courses")
