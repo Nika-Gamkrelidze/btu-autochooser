@@ -4,7 +4,9 @@ Gmail credentials stored encrypted in DB; key in data directory.
 """
 import json
 import os
+import re
 import sqlite3
+import time
 from contextlib import contextmanager
 from datetime import datetime
 
@@ -245,6 +247,76 @@ def get_discovery_end_id() -> int:
         return 800
 
 
+def get_discovery_workers() -> int:
+    """Parallel HTTP workers for discovery (1-8)."""
+    v = get_setting("discovery_workers")
+    if v is not None:
+        try:
+            return max(1, min(8, int(v)))
+        except (ValueError, TypeError):
+            pass
+    try:
+        return max(1, min(8, int(os.environ.get("DISCOVERY_WORKERS", "4").strip())))
+    except (ValueError, TypeError):
+        return 4
+
+
+def get_discovery_delay_seconds() -> float:
+    """Pause each discovery worker takes after every request (0.1-10 s)."""
+    v = get_setting("discovery_delay_seconds")
+    if v is not None:
+        try:
+            return max(0.1, min(10.0, float(v)))
+        except (ValueError, TypeError):
+            pass
+    try:
+        return max(0.1, min(10.0, float(os.environ.get("DISCOVERY_DELAY_SECONDS", "0.35").strip())))
+    except (ValueError, TypeError):
+        return 0.35
+
+
+def get_chooser_start_at() -> str:
+    """Dashboard 'start choosing at' (datetime-local string in the user's local time), or '' for immediately."""
+    return get_setting("chooser_start_at", "") or ""
+
+
+def get_chooser_prelogin_minutes() -> float:
+    """How many minutes before the start time to log in and keep the session warm (0-120)."""
+    v = get_setting("chooser_prelogin_minutes")
+    if v is not None:
+        try:
+            return max(0.0, min(120.0, float(v)))
+        except (ValueError, TypeError):
+            pass
+    try:
+        return max(0.0, min(120.0, float(os.environ.get("CHOOSER_PRELOGIN_MINUTES", "3").strip())))
+    except (ValueError, TypeError):
+        return 3.0
+
+
+def set_chooser_stats(stats: dict):
+    """Live chooser phase/progress (written by the chooser, read by the dashboard)."""
+    now = datetime.utcnow().isoformat() + "Z"
+    payload = dict(stats or {})
+    payload["updated_at"] = time.time()
+    with get_connection() as conn:
+        conn.execute(
+            "INSERT INTO discovery_state (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            ("chooser_stats", json.dumps(payload), now),
+        )
+
+
+def get_chooser_stats():
+    with get_connection() as conn:
+        row = conn.execute("SELECT value FROM discovery_state WHERE key = ?", ("chooser_stats",)).fetchone()
+    if not row:
+        return None
+    try:
+        return json.loads(row["value"])
+    except (ValueError, TypeError):
+        return None
+
+
 def get_single_tab() -> bool:
     v = get_setting("single_tab")
     if v is not None:
@@ -263,8 +335,12 @@ def get_all_settings() -> dict:
     """Return current effective values for dashboard (from DB or env)."""
     return {
         "chooser_retry_seconds": get_chooser_retry_seconds(),
+        "chooser_start_at": get_chooser_start_at(),
+        "chooser_prelogin_minutes": get_chooser_prelogin_minutes(),
         "discovery_start_id": get_discovery_start_id(),
         "discovery_end_id": get_discovery_end_id(),
+        "discovery_workers": get_discovery_workers(),
+        "discovery_delay_seconds": get_discovery_delay_seconds(),
         "single_tab": get_single_tab(),
         "headless": get_headless(),
     }
@@ -274,16 +350,21 @@ def get_settings_for_edit() -> dict:
     """Return current effective values for the edit form (strings)."""
     return {
         "chooser_retry_seconds": str(get_chooser_retry_seconds()),
+        "chooser_start_at": get_chooser_start_at(),
+        "chooser_prelogin_minutes": str(get_chooser_prelogin_minutes()),
         "discovery_start_id": str(get_discovery_start_id()),
         "discovery_end_id": str(get_discovery_end_id()),
+        "discovery_workers": str(get_discovery_workers()),
+        "discovery_delay_seconds": str(get_discovery_delay_seconds()),
         "single_tab": "1" if get_single_tab() else "0",
         "headless": "1" if get_headless() else "0",
     }
 
 
 def set_settings_from_dict(data: dict):
-    """Save settings from dashboard. Keys: chooser_retry_seconds, discovery_start_id, discovery_end_id, single_tab, headless."""
-    for key in ("chooser_retry_seconds", "discovery_start_id", "discovery_end_id", "single_tab", "headless"):
+    """Save settings from dashboard. Keys: chooser_retry_seconds, discovery_start_id, discovery_end_id,
+    discovery_workers, discovery_delay_seconds, single_tab, headless."""
+    for key in ("chooser_retry_seconds", "chooser_start_at", "chooser_prelogin_minutes", "discovery_start_id", "discovery_end_id", "discovery_workers", "discovery_delay_seconds", "single_tab", "headless"):
         if key in data and data[key] is not None:
             v = data[key]
             if isinstance(v, bool):
@@ -377,6 +458,27 @@ def consume_discovery_reset_request() -> bool:
             (now, "discovery_reset_requested"),
         )
         return cur.rowcount > 0
+
+
+def set_discovery_stats(stats: dict):
+    """Live discovery speed (written by the discovery subprocess, read by the dashboard)."""
+    now = datetime.utcnow().isoformat() + "Z"
+    with get_connection() as conn:
+        conn.execute(
+            "INSERT INTO discovery_state (key, value, updated_at) VALUES (?, ?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at",
+            ("discovery_stats", json.dumps(stats), now),
+        )
+
+
+def get_discovery_stats():
+    with get_connection() as conn:
+        row = conn.execute("SELECT value FROM discovery_state WHERE key = ?", ("discovery_stats",)).fetchone()
+    if not row:
+        return None
+    try:
+        return json.loads(row["value"])
+    except (ValueError, TypeError):
+        return None
 
 
 def get_course_groups_snapshot(course_id: int) -> list:
@@ -660,6 +762,51 @@ def add_chooser_target(course_url: str, group_number: str):
 def delete_chooser_target(target_id: int):
     with get_connection() as conn:
         conn.execute("DELETE FROM chooser_targets WHERE id = ?", (target_id,))
+
+
+# Weekday names as they appear on classroom.btu.edu.ge schedules, Monday first
+GEORGIAN_DAYS = ["ორშაბათი", "სამშაბათი", "ოთხშაბათი", "ხუთშაბათი", "პარასკევი", "შაბათი", "კვირა"]
+_TIME_RANGE_RE = re.compile(r"(\d{1,2}):(\d{2})\s*[-–]\s*(\d{1,2}):(\d{2})")
+
+
+def parse_session(session: dict) -> dict:
+    """Add day_index (0=Monday) and start_min/end_min (minutes from midnight) to a schedule entry.
+    Unknown day names or time formats leave those as None so callers can treat the session as unknown."""
+    out = {"day": session.get("day") or "", "time": session.get("time") or "", "room": session.get("room") or ""}
+    day = out["day"].strip()
+    out["day_index"] = GEORGIAN_DAYS.index(day) if day in GEORGIAN_DAYS else None
+    m = _TIME_RANGE_RE.search(out["time"])
+    if m:
+        h1, m1, h2, m2 = (int(x) for x in m.groups())
+        out["start_min"], out["end_min"] = h1 * 60 + m1, h2 * 60 + m2
+    else:
+        out["start_min"] = out["end_min"] = None
+    return out
+
+
+def get_groups_with_schedule():
+    """All groups with their course and parsed schedule, for the schedule finder."""
+    with get_connection() as conn:
+        rows = conn.execute(
+            """SELECT c.id AS course_id, c.url AS course_url, c.name AS course_name, c.course_code, c.semester_text,
+                      g.id AS group_id, g.group_number, g.lecturer_name, g.capacity, g.extra
+               FROM courses c JOIN groups g ON g.course_id = c.id
+               ORDER BY c.name, g.group_number"""
+        ).fetchall()
+    out = []
+    for r in rows:
+        d = dict(r)
+        extra = d.pop("extra")
+        sessions = []
+        if extra:
+            try:
+                ex = json.loads(extra) if isinstance(extra, str) else extra
+                sessions = ex.get("schedule") or [] if isinstance(ex, dict) else []
+            except (TypeError, ValueError):
+                sessions = []
+        d["sessions"] = [parse_session(s) for s in sessions if isinstance(s, dict)]
+        out.append(d)
+    return out
 
 
 def get_groups_with_course_info(limit: int = 50000):

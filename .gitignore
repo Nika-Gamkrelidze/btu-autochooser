@@ -4,3 +4,4 @@ venv/
 __pycache__/
 btu.db
 .credentials_key
+chrome-profile/

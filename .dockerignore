@@ -10,3 +10,4 @@ btu.db
 Dockerfile
 docker-compose.yml
 .dockerignore
+chrome-profile/

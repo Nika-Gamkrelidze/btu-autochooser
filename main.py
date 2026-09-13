@@ -32,6 +32,8 @@ def _get_gmail_credentials():
     )
 
 
+import chooser_engine
+
 try:
     from db import (
         log_activity,
@@ -42,6 +44,9 @@ try:
         get_chooser_retry_seconds,
         get_headless,
         get_single_tab,
+        get_chooser_start_at,
+        get_chooser_prelogin_minutes,
+        set_chooser_stats,
     )
 except ImportError:
     def log_activity(msg, detail=None):
@@ -63,6 +68,15 @@ except ImportError:
         return os.environ.get("HEADLESS", "").strip().lower() in ("1", "true", "yes")
     def get_single_tab():
         return os.environ.get("SINGLE_TAB", "").strip().lower() in ("1", "true", "yes")
+    def get_chooser_start_at():
+        return os.environ.get("CHOOSER_START_AT", "").strip()
+    def get_chooser_prelogin_minutes():
+        try:
+            return max(0.0, float(os.environ.get("CHOOSER_PRELOGIN_MINUTES", "3").strip()))
+        except (ValueError, TypeError):
+            return 3.0
+    def set_chooser_stats(stats):
+        pass
 
 from selenium import webdriver
 from selenium.common.exceptions import WebDriverException
@@ -139,7 +153,15 @@ def _clear_chromedriver_cache_and_redownload():
             pass
 
 
-def create_driver():
+def get_chrome_profile_dir():
+    """Persistent Chrome profile for the chooser, so Google stays signed in across restarts and a
+    registration-day kick only needs a quick 'Sign in with Google' redirect (far fewer Google requests).
+    Lives next to the DB; discovery uses its own fresh driver so the two never share a profile."""
+    from db import DB_PATH
+    return os.path.join(os.path.dirname(os.path.abspath(DB_PATH)), "chrome-profile")
+
+
+def create_driver(user_data_dir=None):
     options = Options()
     if get_headless():
         options.add_argument("--headless=new")
@@ -161,8 +183,9 @@ def create_driver():
         "credentials_enable_service": False,
         "profile.password_manager_enabled": False,
     })
-    if CHROME_USER_DATA_DIR:
-        options.add_argument(f"--user-data-dir={CHROME_USER_DATA_DIR}")
+    profile = user_data_dir or CHROME_USER_DATA_DIR
+    if profile:
+        options.add_argument(f"--user-data-dir={profile}")
         options.add_argument("--profile-directory=Default")
     # Docker/Chromium: use system binary when CHROME_BIN and CHROMEDRIVER_PATH are set
     chrome_bin = os.environ.get("CHROME_BIN", "").strip()
@@ -484,7 +507,122 @@ def wait_until_chooser_resumed():
         time.sleep(1.5)
 
 
+class SeleniumBrowser:
+    """Adapts a Selenium Chrome driver to the chooser_engine.Browser protocol.
+
+    Translates dead-driver / crash errors into BrowserCrashed so the engine kills and restarts Chrome,
+    and packs navigate + follow-groups-tab + click-არჩევა into one choose() call. Uses a persistent
+    profile so re-login after a registration-day kick is a single Google redirect."""
+
+    start_url = START_URL
+
+    def __init__(self):
+        self.driver = None
+        self.wait = None
+
+    def start(self):
+        self.driver = create_driver(user_data_dir=get_chrome_profile_dir())
+        self.wait = WebDriverWait(self.driver, timeout=10)
+        try:
+            self.driver.get(START_URL)
+        except WebDriverException as e:
+            raise chooser_engine.BrowserCrashed(str(e))
+
+    def quit(self):
+        if self.driver is not None:
+            try:
+                self.driver.quit()
+            finally:
+                self.driver = None
+
+    def current_url(self):
+        try:
+            return self.driver.current_url
+        except WebDriverException as e:
+            raise chooser_engine.BrowserCrashed(str(e))
+
+    def page_source(self):
+        try:
+            return self.driver.page_source
+        except WebDriverException as e:
+            raise chooser_engine.BrowserCrashed(str(e))
+
+    def get(self, url):
+        try:
+            self.driver.get(url)
+        except WebDriverException as e:
+            raise chooser_engine.BrowserCrashed(str(e))
+
+    def login(self):
+        try:
+            wait_for_google_login(self.driver, self.wait, max_wait_2fa_seconds=90)
+        except WebDriverException as e:
+            raise chooser_engine.BrowserCrashed(str(e))
+
+    def choose(self, url, group):
+        try:
+            self.driver.get(url)
+            open_groups_tab(self.driver)
+            dismiss_sign_in_to_chrome_prompt(self.driver)
+            try:
+                self.wait.until(EC.presence_of_element_located((By.CSS_SELECTOR, "a.group_title")))
+            except Exception:
+                pass
+            return try_choose_group_on_page(self.driver, self.wait, group)
+        except WebDriverException as e:
+            raise chooser_engine.BrowserCrashed(str(e))
+
+
+def _chooser_start_epoch():
+    """Parse the dashboard 'start choosing at' setting (datetime-local, user's local time) to epoch, or None."""
+    raw = (get_chooser_start_at() or "").strip()
+    if not raw:
+        return None
+    from datetime import datetime
+    try:
+        return datetime.fromisoformat(raw).timestamp()
+    except ValueError:
+        log_activity("Chooser schedule ignored", f"Could not read start time {raw!r}; starting immediately")
+        return None
+
+
+def run_registration_chooser():
+    """Registration-day chooser: schedule + pre-login + fast recovery + verify, via chooser_engine."""
+    targets = [{"url": u, "group": g} for u, g in _load_course_list()]
+    cfg = chooser_engine.ChooserConfig(
+        start_at=_chooser_start_epoch(),
+        prelogin_seconds=int(get_chooser_prelogin_minutes() * 60),
+        retry_seconds=get_chooser_retry_seconds(),
+    )
+    rc = chooser_engine.RegistrationChooser(
+        SeleniumBrowser(),
+        [(t["url"], t["group"]) for t in targets],
+        config=cfg,
+        is_paused=get_chooser_paused,
+        log=log_activity,
+        on_state=lambda **kw: set_chooser_stats(kw),
+        on_success=lambda url, group, already: _notify_chooser_success(url, group, already=already),
+    )
+    rc.run()
+
+
 def main():
+    wait_until_chooser_resumed()
+    log_activity("Chooser resumed", "Starting browser")
+    # Registration-day flow: schedule, pre-login, fast re-login through the outage, verify each choice.
+    if not _load_course_list():
+        log_activity("No targets in dashboard", "Add courses to auto-choose, then resume")
+        while not get_chooser_paused() and not _load_course_list():
+            time.sleep(3)
+    run_registration_chooser()
+    # After a completed run (or a pause), idle so the dashboard/discovery keep running; the outer
+    # __main__ loop re-enters main() when the user resumes or edits targets.
+    while get_chooser_paused():
+        time.sleep(2)
+    return
+
+
+def _legacy_main():
     wait_until_chooser_resumed()
     log_activity("Chooser resumed", "Starting browser")
     driver = create_driver()

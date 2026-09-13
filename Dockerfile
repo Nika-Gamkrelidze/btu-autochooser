@@ -15,7 +15,7 @@ COPY requirements.txt .
 RUN pip install --no-cache-dir -r requirements.txt
 
 # Copy application
-COPY main.py app_dashboard.py db.py discovery.py ./
+COPY main.py app_dashboard.py db.py discovery.py schedule_finder.py chooser_engine.py ./
 
 # Data directory for SQLite DB (mounted as volume)
 RUN mkdir -p /app/data

@@ -36,6 +36,9 @@ from db import (
     get_discovery_end_id,
     get_last_processed_id,
     request_discovery_reset,
+    get_discovery_stats,
+    get_chooser_stats,
+    get_chooser_start_at,
     get_chooser_targets,
     get_chooser_targets_enriched,
     add_chooser_target,
@@ -528,6 +531,23 @@ INDEX_HTML = """<!DOCTYPE html>
             <button type="button" class="btn btn-secondary" id="chooserResumeBtn" onclick="chooserResume()" style="display:none;">Resume chooser</button>
             <span id="chooserStatus" class="sync-status"></span>
           </div>
+          <div class="settings-form" style="margin-top: 14px;">
+            <div class="settings-row">
+              <label for="chooserStartAt">Start choosing at</label>
+              <input type="datetime-local" id="chooserStartAt">
+              <button type="button" class="btn btn-secondary btn-pag" onclick="clearChooserStart()">Now</button>
+            </div>
+            <div class="settings-row">
+              <label for="chooserPrelogin">Pre-login (min before)</label>
+              <input type="number" id="chooserPrelogin" min="0" max="120" step="1" placeholder="3">
+            </div>
+            <p class="settings-note">Leave the time empty to choose immediately when resumed. On the scheduled day the chooser logs in early, waits out the outage, and keeps retrying (re-login, browser restart) until every target is chosen.</p>
+            <div class="chooser-controls">
+              <button type="button" class="btn btn-primary" onclick="saveChooserSchedule()">Save schedule</button>
+              <span id="chooserScheduleStatus" class="sync-status"></span>
+            </div>
+          </div>
+          <div id="chooserPhase" class="sync-status"></div>
         </div>
         <div class="panel">
           <h2>Course discovery</h2>
@@ -538,6 +558,7 @@ INDEX_HTML = """<!DOCTYPE html>
             <button type="button" class="btn btn-secondary" id="discoveryResetBtn" onclick="discoveryReset()">Reset index</button>
             <span id="discoveryStatus" class="sync-status"></span>
           </div>
+          <div id="discoverySpeed" class="sync-status"></div>
         </div>
         <div class="panel">
           <h2>Settings</h2>
@@ -556,6 +577,14 @@ INDEX_HTML = """<!DOCTYPE html>
               <input type="number" id="settingDiscoveryEnd" min="1" placeholder="800">
             </div>
             <div class="settings-row">
+              <label for="settingDiscoveryWorkers">Discovery workers</label>
+              <input type="number" id="settingDiscoveryWorkers" min="1" max="8" step="1" placeholder="4">
+            </div>
+            <div class="settings-row">
+              <label for="settingDiscoveryDelay">Discovery delay (sec)</label>
+              <input type="number" id="settingDiscoveryDelay" min="0.1" max="10" step="0.05" placeholder="0.35">
+            </div>
+            <div class="settings-row">
               <label for="settingSingleTab">Single tab</label>
               <input type="checkbox" id="settingSingleTab">
             </div>
@@ -563,7 +592,7 @@ INDEX_HTML = """<!DOCTYPE html>
               <label for="settingHeadless">Headless</label>
               <input type="checkbox" id="settingHeadless">
             </div>
-            <p class="settings-note">SINGLE_TAB and HEADLESS apply after restarting the chooser app.</p>
+            <p class="settings-note">SINGLE_TAB and HEADLESS apply after restarting the chooser app. Discovery workers and delay apply within a few seconds.</p>
             <div class="chooser-controls">
               <button type="button" class="btn btn-primary" onclick="saveSettings()">Save settings</button>
               <span id="settingsStatus" class="sync-status"></span>
@@ -1054,14 +1083,45 @@ INDEX_HTML = """<!DOCTYPE html>
     function chooserResume() {
       fetch('/api/chooser/resume', { method: 'POST' }).then(function(r) { return r.json(); }).then(function() { loadChooserStatus(); });
     }
+    var chooserScheduleLoaded = false;
+    var CHOOSER_PHASE_LABEL = {
+      scheduled: 'Waiting for start time', prelogin: 'Pre-login (warming session)', logging_in: 'Logging in',
+      waiting_site: 'Waiting for BTU to respond', restarting: 'Restarting browser', choosing: 'Choosing',
+      paused: 'Paused', done: 'All targets chosen', idle: 'Idle'
+    };
     function loadChooserStatus() {
       fetch('/api/chooser/status').then(function(r) { return r.json(); }).then(function(s) {
         var paused = s.paused;
         document.getElementById('chooserPauseBtn').style.display = paused ? 'none' : 'inline-block';
         document.getElementById('chooserResumeBtn').style.display = paused ? 'inline-block' : 'none';
         document.getElementById('chooserStatus').textContent = paused ? 'Chooser is paused.' : 'Chooser is running.';
+        if (!chooserScheduleLoaded) {
+          document.getElementById('chooserStartAt').value = s.start_at || '';
+          chooserScheduleLoaded = true;
+        }
+        var el = document.getElementById('chooserPhase');
+        var st = s.stats;
+        if (paused || !st) { el.textContent = ''; return; }
+        var txt = (CHOOSER_PHASE_LABEL[st.phase] || st.phase || '');
+        if (st.total) txt += ' · ' + (st.chosen || 0) + '/' + st.total + ' chosen';
+        if (st.seconds_to_start != null && (st.phase === 'scheduled' || st.phase === 'prelogin')) txt += ' · starts in ' + fmtDuration(st.seconds_to_start);
+        if (st.login_failures) txt += ' · login retries ' + st.login_failures;
+        el.textContent = txt;
       });
     }
+    function saveChooserSchedule() {
+      var payload = {
+        chooser_start_at: document.getElementById('chooserStartAt').value || '',
+        chooser_prelogin_minutes: document.getElementById('chooserPrelogin').value || '3'
+      };
+      var status = document.getElementById('chooserScheduleStatus');
+      status.textContent = 'Saving…';
+      fetch('/api/settings', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) })
+        .then(function(r) { return r.json().then(function(d) { return r.ok ? d : Promise.reject(d); }); })
+        .then(function() { status.textContent = 'Saved. Resume the chooser to arm it.'; setTimeout(function() { status.textContent = ''; }, 4000); })
+        .catch(function(err) { status.textContent = (err && err.error) || 'Save failed'; });
+    }
+    function clearChooserStart() { document.getElementById('chooserStartAt').value = ''; }
     function discoveryPause() {
       fetch('/api/discovery/pause', { method: 'POST' }).then(function(r) { return r.json(); }).then(function() { loadDiscoveryStatus(); });
     }
@@ -1084,7 +1144,16 @@ INDEX_HTML = """<!DOCTYPE html>
           text += ' Starts from ID ' + s.start_id + ' (range ' + s.start_id + '–' + s.end_id + ').';
         }
         document.getElementById('discoveryStatus').textContent = text;
+        var sp = s.speed;
+        document.getElementById('discoverySpeed').textContent = paused ? '' : sp
+          ? 'Speed ' + sp.ids_per_min + ' IDs/min · running ' + fmtDuration(sp.elapsed_seconds) + (sp.eta_seconds != null ? ' · ETA ' + fmtDuration(sp.eta_seconds) : '') + ' · ' + sp.workers + ' worker(s), ' + sp.delay_seconds + 's delay'
+          : 'Speed: waiting for discovery to start scanning…';
       });
+    }
+    function fmtDuration(sec) {
+      sec = Math.max(0, Math.round(sec));
+      var h = Math.floor(sec / 3600), m = Math.floor(sec % 3600 / 60), r = sec % 60;
+      return h ? h + 'h ' + m + 'm' : m ? m + 'm ' + r + 's' : r + 's';
     }
     function loadCredentialsStatus() {
       fetch('/api/credentials/status').then(function(r) { return r.json(); }).then(function(s) {
@@ -1128,8 +1197,11 @@ INDEX_HTML = """<!DOCTYPE html>
     function loadSettings() {
       fetch('/api/settings').then(function(r) { return r.json(); }).then(function(s) {
         document.getElementById('settingChooserRetry').value = s.chooser_retry_seconds || '1';
+        document.getElementById('chooserPrelogin').value = s.chooser_prelogin_minutes || '3';
         document.getElementById('settingDiscoveryStart').value = s.discovery_start_id || '1';
         document.getElementById('settingDiscoveryEnd').value = s.discovery_end_id || '800';
+        document.getElementById('settingDiscoveryWorkers').value = s.discovery_workers || '4';
+        document.getElementById('settingDiscoveryDelay').value = s.discovery_delay_seconds || '0.35';
         document.getElementById('settingSingleTab').checked = s.single_tab === '1' || s.single_tab === true;
         document.getElementById('settingHeadless').checked = s.headless === '1' || s.headless === true;
       });
@@ -1139,6 +1211,8 @@ INDEX_HTML = """<!DOCTYPE html>
         chooser_retry_seconds: document.getElementById('settingChooserRetry').value,
         discovery_start_id: document.getElementById('settingDiscoveryStart').value,
         discovery_end_id: document.getElementById('settingDiscoveryEnd').value,
+        discovery_workers: document.getElementById('settingDiscoveryWorkers').value,
+        discovery_delay_seconds: document.getElementById('settingDiscoveryDelay').value,
         single_tab: document.getElementById('settingSingleTab').checked ? '1' : '0',
         headless: document.getElementById('settingHeadless').checked ? '1' : '0'
       };
@@ -1248,7 +1322,13 @@ def api_sync_status():
 
 @app.route("/api/chooser/status")
 def api_chooser_status():
-    return jsonify({"paused": get_chooser_paused()})
+    stats = get_chooser_stats()
+    live = stats if stats and time.time() - stats.get("updated_at", 0) < 30 else None
+    return jsonify({
+        "paused": get_chooser_paused(),
+        "start_at": get_chooser_start_at(),
+        "stats": live,
+    })
 
 
 @app.route("/api/chooser/pause", methods=["POST"])
@@ -1287,12 +1367,31 @@ def api_credentials_post():
 
 @app.route("/api/discovery/status")
 def api_discovery_status():
+    last_id = get_last_processed_id(0)
+    end_id = get_discovery_end_id()
     return jsonify({
         "paused": get_discovery_paused(),
-        "last_processed_id": get_last_processed_id(0),
+        "last_processed_id": last_id,
         "start_id": get_discovery_start_id(),
-        "end_id": get_discovery_end_id(),
+        "end_id": end_id,
+        "speed": _discovery_speed(last_id, end_id),
     })
+
+
+def _discovery_speed(last_id, end_id):
+    """Live discovery speed for the dashboard, or None if no pass has reported in the last 15 seconds."""
+    stats = get_discovery_stats()
+    now = time.time()
+    if not stats or now - stats.get("updated_at", 0) > 15:
+        return None
+    ids_per_sec = (stats.get("ids_per_min") or 0) / 60
+    return {
+        "ids_per_min": round(stats.get("ids_per_min") or 0),
+        "elapsed_seconds": int(now - stats.get("started_at", now)),
+        "eta_seconds": int(max(0, end_id - last_id) / ids_per_sec) if ids_per_sec > 0 else None,
+        "workers": stats.get("workers"),
+        "delay_seconds": stats.get("delay_seconds"),
+    }
 
 
 @app.route("/api/discovery/pause", methods=["POST"])
@@ -1330,12 +1429,34 @@ def api_settings_post():
             v = float(retry)
             if v < 0.3 or v > 10:
                 return jsonify({"error": "chooser_retry_seconds must be between 0.3 and 10"}), 400
+        start_at = data.get("chooser_start_at")
+        if start_at:
+            from datetime import datetime as _dt
+            try:
+                _dt.fromisoformat(str(start_at))
+            except ValueError:
+                return jsonify({"error": "Invalid start time"}), 400
+        prelogin = data.get("chooser_prelogin_minutes")
+        if prelogin is not None and str(prelogin) != "":
+            v = float(prelogin)
+            if v < 0 or v > 120:
+                return jsonify({"error": "chooser_prelogin_minutes must be between 0 and 120"}), 400
         start_id = data.get("discovery_start_id")
         if start_id is not None:
             int(start_id)
         end_id = data.get("discovery_end_id")
         if end_id is not None:
             int(end_id)
+        workers = data.get("discovery_workers")
+        if workers is not None:
+            v = int(workers)
+            if v < 1 or v > 8:
+                return jsonify({"error": "discovery_workers must be between 1 and 8"}), 400
+        delay = data.get("discovery_delay_seconds")
+        if delay is not None:
+            v = float(delay)
+            if v < 0.1 or v > 10:
+                return jsonify({"error": "discovery_delay_seconds must be between 0.1 and 10"}), 400
         set_settings_from_dict(data)
         return jsonify({"ok": True})
     except (ValueError, TypeError) as e:
